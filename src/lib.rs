@@ -1,3 +1,4 @@
+pub mod adapters;
 pub mod integrations;
 pub mod models;
 pub mod paths;
