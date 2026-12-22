@@ -64,6 +64,16 @@ relai install-skill
 - **Antigravity** (`agy`) — initial release
 - **Extensible**: `HarnessAdapter` trait for adding `codex`, `opencode`, `gemini-cli`, etc.
 
+## Development
+
+Requires stable Rust (`rustup` or `mise`). Run the setup script to verify your toolchain and run the test suite:
+
+```bash
+./scripts/setup.sh
+```
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for prerequisites, daily checks (`fmt`, `clippy`, `test`), code conventions, and PR guidelines.
+
 ## License
 
 MIT
