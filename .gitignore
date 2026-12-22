@@ -1,0 +1,11 @@
+/target
+dist/
+/worktrees
+
+# OS and editor temporary files
+.DS_Store
+*.swp
+*.swo
+*~
+.env
+.env.*
