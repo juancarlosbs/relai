@@ -8,7 +8,7 @@ repository = "https://github.com/juancarlosbs/relai"
 
 [dependencies]
 anyhow = "1"
-chrono = "0.4"
+chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 regex = "1"
 rusqlite = { version = "0.44", features = ["bundled"] }

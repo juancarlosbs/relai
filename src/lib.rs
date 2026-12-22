@@ -1,3 +1,7 @@
+pub mod integrations;
+pub mod models;
+pub mod paths;
+
 use anyhow::Result;
 use clap::Parser;
 
