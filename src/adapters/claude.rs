@@ -3,22 +3,27 @@
 
 use std::collections::HashMap;
 use std::env;
-use std::fs::{self, File};
-use std::io::{self, BufRead, BufReader};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, Utc};
+use anyhow::{Context, Result, anyhow};
 use serde_json::Value;
 
 use super::HarnessAdapter;
+use super::transcript::{
+    TurnLog, canonical, error_marker, modified_at, non_empty_str, read_jsonl_events, rfc3339_field,
+    select_session,
+};
 use crate::integrations::omarchy;
-use crate::models::{ExtractedSession, Role, SessionSummary, ToolAction, Turn};
+use crate::models::{ExtractedSession, SessionSummary, ToolAction};
 use crate::paths;
 
+#[cfg(test)]
+use super::transcript::TITLE_MAX_CHARS;
+
 const NAME: &str = "claude";
-const TITLE_MAX_CHARS: usize = 80;
-const ERROR_SUMMARY_MAX_CHARS: usize = 200;
+const HARNESS: &str = "Claude Code";
 const TRACKED_TOOLS: [&str; 5] = ["Read", "Edit", "Write", "MultiEdit", "Bash"];
 
 /// Reads Claude Code sessions straight from disk, without any API call.
@@ -126,7 +131,7 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     fn display_name(&self) -> &'static str {
-        "Claude Code"
+        HARNESS
     }
 
     fn default_skill_dir(&self, home: &Path) -> PathBuf {
@@ -148,7 +153,7 @@ impl HarnessAdapter for ClaudeAdapter {
                     continue;
                 }
             };
-            if transcript.turns.is_empty() {
+            if transcript.log.turns.is_empty() {
                 continue;
             }
             let summary = summarize(&path, &transcript)?;
@@ -168,43 +173,13 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     fn extract_session(&self, session_id: &str) -> Result<ExtractedSession> {
-        let wanted = session_id.trim();
-        if wanted.is_empty() {
-            bail!("Claude Code session id must not be empty");
-        }
-
         let projects = self.projects_dir()?;
         let files = self.session_files(&projects)?;
-        let exact: Vec<&PathBuf> = files.iter().filter(|p| file_stem(p) == wanted).collect();
-        let mut candidates = if exact.is_empty() {
-            files
-                .iter()
-                .filter(|p| file_stem(p).starts_with(wanted))
-                .collect()
-        } else {
-            exact
-        };
-        candidates.sort();
-
-        let path = match candidates.as_slice() {
-            [path] => *path,
-            [] => bail!(
-                "no Claude Code session matches '{wanted}' under {}",
-                projects.display()
-            ),
-            many => bail!(
-                "Claude Code session id '{wanted}' is ambiguous; matches: {}",
-                many.iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-        };
-
-        let transcript = parse_transcript(path)?;
+        let path = select_session(HARNESS, session_id, files, file_stem, &projects)?;
+        let transcript = parse_transcript(&path)?;
         Ok(ExtractedSession {
-            summary: summarize(path, &transcript)?,
-            turns: transcript.turns,
+            summary: summarize(&path, &transcript)?,
+            turns: transcript.log.turns,
             artifacts: Vec::new(),
         })
     }
@@ -230,7 +205,7 @@ struct Transcript {
     git_branch: Option<String>,
     custom_title: Option<String>,
     ai_title: Option<String>,
-    turns: Vec<Turn>,
+    log: TurnLog,
     tool_positions: HashMap<String, (usize, usize)>,
 }
 
@@ -271,10 +246,10 @@ impl Transcript {
     }
 
     fn apply_user(&mut self, event: &Value) {
-        let timestamp = parse_timestamp(event);
+        let timestamp = rfc3339_field(event, "timestamp");
         let content = &event["message"]["content"];
         if let Some(text) = content.as_str() {
-            self.push_user(text, timestamp);
+            self.log.push_user(text, timestamp);
             return;
         }
         let Some(blocks) = content.as_array() else {
@@ -289,30 +264,17 @@ impl Transcript {
                 _ => {}
             }
         }
-        self.push_user(&texts.join("\n\n"), timestamp);
-    }
-
-    fn push_user(&mut self, text: &str, timestamp: Option<DateTime<Utc>>) {
-        let text = text.trim();
-        if text.is_empty() {
-            return;
-        }
-        self.turns.push(Turn {
-            role: Role::User,
-            text: text.to_string(),
-            timestamp,
-            tools: Vec::new(),
-        });
+        self.log.push_user(&texts.join("\n\n"), timestamp);
     }
 
     fn mark_tool_error(&mut self, block: &Value) {
         let Some(id) = block["tool_use_id"].as_str() else {
             return;
         };
-        let Some(&(turn, tool)) = self.tool_positions.get(id) else {
+        let Some(&position) = self.tool_positions.get(id) else {
             return;
         };
-        let action = &mut self.turns[turn].tools[tool];
+        let action = self.log.tool_mut(position);
         action.is_error = true;
         action.summary = Some(error_summary(&block["content"]));
     }
@@ -325,39 +287,16 @@ impl Transcript {
             .iter()
             .filter(|b| b["type"] == "text")
             .filter_map(|b| b["text"].as_str())
-            .map(str::trim)
-            .filter(|t| !t.is_empty())
             .collect();
-        let tools: Vec<(String, ToolAction)> = blocks
+        let (ids, tools): (Vec<String>, Vec<ToolAction>) = blocks
             .iter()
             .filter(|b| b["type"] == "tool_use")
             .filter_map(tool_action)
-            .collect();
-        if texts.is_empty() && tools.is_empty() {
-            return;
-        }
-
-        if self.turns.last().is_none_or(|t| t.role != Role::Assistant) {
-            self.turns.push(Turn {
-                role: Role::Assistant,
-                text: String::new(),
-                timestamp: parse_timestamp(event),
-                tools: Vec::new(),
-            });
-        }
-        let turn_index = self.turns.len() - 1;
-        let turn = &mut self.turns[turn_index];
-        for text in texts {
-            if !turn.text.is_empty() {
-                turn.text.push_str("\n\n");
-            }
-            turn.text.push_str(text);
-        }
-        for (id, action) in tools {
-            self.tool_positions
-                .insert(id, (turn_index, turn.tools.len()));
-            turn.tools.push(action);
-        }
+            .unzip();
+        let positions = self
+            .log
+            .push_assistant(&texts, tools, rfc3339_field(event, "timestamp"));
+        self.tool_positions.extend(ids.into_iter().zip(positions));
     }
 }
 
@@ -388,58 +327,19 @@ fn error_summary(content: &Value) -> String {
             .join("\n"),
         _ => String::new(),
     };
-    let first_line = text.lines().map(str::trim).find(|l| !l.is_empty());
-    first_line.map_or_else(
-        || "tool returned an error".to_string(),
-        |line| truncate_chars(line, ERROR_SUMMARY_MAX_CHARS),
-    )
+    error_marker(&text)
 }
 
 fn parse_transcript(path: &Path) -> Result<Transcript> {
-    let file = File::open(path)
-        .with_context(|| format!("failed to open Claude Code transcript {}", path.display()))?;
-    let mut reader = BufReader::new(file);
     let mut transcript = Transcript::default();
-    let mut line = Vec::new();
-    let mut line_number = 0;
-    loop {
-        line.clear();
-        let read = reader.read_until(b'\n', &mut line).with_context(|| {
-            format!(
-                "failed to read line {} of {}",
-                line_number + 1,
-                path.display()
-            )
-        })?;
-        if read == 0 {
-            break;
-        }
-        line_number += 1;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        match serde_json::from_slice::<Value>(&line) {
-            Ok(event) => transcript.apply(&event),
-            Err(err) => eprintln!(
-                "warning: skipping malformed line {line_number} in {}: {err}",
-                path.display()
-            ),
-        }
-    }
+    read_jsonl_events(path, HARNESS, |event| transcript.apply(event))?;
     Ok(transcript)
 }
 
 fn summarize(path: &Path, transcript: &Transcript) -> Result<SessionSummary> {
     let stem = file_stem(path);
     let session_id = stem.to_string();
-    let modified = fs::metadata(path)
-        .and_then(|m| m.modified())
-        .with_context(|| format!("failed to read modification time of {}", path.display()))?;
-    let first_prompt = transcript
-        .turns
-        .iter()
-        .find(|t| t.role == Role::User)
-        .map(|t| one_line_title(&t.text));
+    let first_prompt = transcript.log.first_prompt_title();
 
     let title = custom_title_file(path, stem)
         .or_else(|| transcript.custom_title.clone())
@@ -453,12 +353,8 @@ fn summarize(path: &Path, transcript: &Transcript) -> Result<SessionSummary> {
         title,
         cwd: transcript.cwd.clone(),
         git_branch: transcript.git_branch.clone(),
-        updated_at: DateTime::<Utc>::from(modified),
-        turn_count: transcript
-            .turns
-            .iter()
-            .filter(|t| t.role == Role::User)
-            .count(),
+        updated_at: modified_at(path)?,
+        turn_count: transcript.log.user_turn_count(),
         source_path: path.to_path_buf(),
     })
 }
@@ -485,47 +381,14 @@ fn custom_title_file(transcript_path: &Path, stem: &str) -> Option<String> {
     }
 }
 
-fn one_line_title(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    truncate_chars(&collapsed, TITLE_MAX_CHARS)
-}
-
-fn truncate_chars(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_string();
-    }
-    let mut truncated: String = text.chars().take(max_chars).collect();
-    truncated.push('…');
-    truncated
-}
-
-fn non_empty_str(value: &Value, key: &str) -> Option<String> {
-    value[key]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
-}
-
 fn is_flagged(value: &Value, key: &str) -> bool {
     value[key].as_bool().unwrap_or(false)
-}
-
-fn parse_timestamp(event: &Value) -> Option<DateTime<Utc>> {
-    let raw = event["timestamp"].as_str()?;
-    DateTime::parse_from_rfc3339(raw)
-        .ok()
-        .map(|t| t.with_timezone(&Utc))
 }
 
 fn file_stem(path: &Path) -> &str {
     path.file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default()
-}
-
-fn canonical(path: &Path) -> PathBuf {
-    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
 #[cfg(test)]

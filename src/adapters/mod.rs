@@ -7,6 +7,7 @@
 //! harnesses can be added without modifying core logic.
 
 pub mod claude;
+mod transcript;
 
 use std::collections::BTreeMap;
 use std::fmt;
