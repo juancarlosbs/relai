@@ -18,6 +18,7 @@ use crate::models::{
 };
 use crate::paths;
 use crate::picker;
+use crate::skill::{self, InstallMode};
 use crate::summarize;
 use crate::terminal;
 
@@ -122,6 +123,21 @@ enum Command {
         cwd: Option<PathBuf>,
         #[command(flatten)]
         launch: LaunchArgs,
+    },
+    /// Install the bundled `handoff` skill for every (or one) harness
+    InstallSkill {
+        /// `all`, `agents` (only ~/.agents/skills/handoff) or one adapter name
+        #[arg(long, default_value = "all")]
+        targets: String,
+        /// Link harness skill directories to the canonical copy, or copy into each
+        #[arg(long, value_enum, default_value_t = InstallMode::Symlink)]
+        mode: InstallMode,
+        /// Move conflicting skill files aside to a timestamped backup and install
+        #[arg(long)]
+        force: bool,
+        /// Print what would change without touching anything
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Delete old handoff files from the relai state directory
     Clean {
@@ -247,6 +263,24 @@ pub fn run() -> Result<()> {
                 None => current_dir()?,
             };
             start(target, handoff, cwd, &launch, &mut out)
+        }
+        Command::InstallSkill {
+            targets,
+            mode,
+            force,
+            dry_run,
+        } => {
+            let home = paths::home_dir()?;
+            let dirs: Vec<PathBuf> = match targets.to_ascii_lowercase().as_str() {
+                "all" => registry
+                    .list()
+                    .iter()
+                    .map(|adapter| adapter.default_skill_dir(&home))
+                    .collect(),
+                "agents" => Vec::new(),
+                name => vec![registry.get(name)?.default_skill_dir(&home)],
+            };
+            skill::install(&home, &dirs, mode, force, dry_run, Utc::now(), &mut out)
         }
         Command::Clean {
             older_than_days,
