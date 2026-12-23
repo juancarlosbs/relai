@@ -7,6 +7,7 @@ pub mod models;
 pub mod paths;
 pub mod picker;
 pub mod redact;
+pub mod summarize;
 pub mod terminal;
 
 pub fn format_error(err: &anyhow::Error) -> String {
