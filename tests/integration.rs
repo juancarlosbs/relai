@@ -380,3 +380,218 @@ fn clean_without_state_dir_is_a_no_op() {
     assert_ok(&out);
     assert!(stderr(&out).contains("no handoffs"), "{}", stderr(&out));
 }
+
+#[cfg(unix)]
+fn write_fake_binary(env: &Env, name: &str, record: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = env.path("bin").join(name);
+    let script = format!(
+        "#!/bin/sh\npwd > '{rec}'\nfor arg in \"$@\"; do printf '%s\\n---\\n' \"$arg\" >> '{rec}'; done\n",
+        rec = record.display()
+    );
+    fs::write(&path, script).expect("write fake binary");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+fn dry_run_field(text: &str, field: &str) -> String {
+    text.lines()
+        .find_map(|l| l.strip_prefix(&format!("{field}: ")))
+        .unwrap_or_else(|| panic!("no {field} line:\n{text}"))
+        .to_string()
+}
+
+#[test]
+fn from_dry_run_writes_handoff_and_shows_safe_launch_in_session_cwd() {
+    let env = Env::new();
+    env.add_claude_session(
+        "hhhh-session",
+        &env.path("project"),
+        "SECRET TRANSCRIPT TEXT",
+        5,
+    );
+
+    let out = env.run_in(
+        &env.path("elsewhere"),
+        &["from", "claude", "--all-dirs", "--dry-run"],
+    );
+    assert_ok(&out);
+    let text = stdout(&out);
+    assert_eq!(
+        PathBuf::from(dry_run_field(&text, "cwd")),
+        env.path("project")
+    );
+    let handoff = PathBuf::from(dry_run_field(&text, "handoff"));
+    assert_eq!(handoff.parent(), Some(env.handoffs().as_path()));
+    assert!(handoff.is_file(), "dry run still writes the handoff");
+    let command = dry_run_field(&text, "command");
+    assert!(
+        command.starts_with("agy --prompt-interactive '"),
+        "{command}"
+    );
+    assert!(
+        command.contains(&handoff.display().to_string()),
+        "{command}"
+    );
+    assert!(command.contains("wait for my confirmation"), "{command}");
+    assert!(
+        !command.contains("SECRET TRANSCRIPT TEXT"),
+        "transcript leaked into argv: {command}"
+    );
+}
+
+#[test]
+fn from_auto_extra_prompt_and_no_cd_change_the_plan() {
+    let env = Env::new();
+    env.add_claude_session("iiii-session", &env.path("project"), "goal", 5);
+
+    let out = env.run_in(
+        &env.path("elsewhere"),
+        &[
+            "from",
+            "claude",
+            "iiii",
+            "--to",
+            "claude",
+            "--no-cd",
+            "--auto",
+            "--extra-prompt",
+            "Run tests first.",
+            "--dry-run",
+        ],
+    );
+    assert_ok(&out);
+    let text = stdout(&out);
+    assert_eq!(
+        PathBuf::from(dry_run_field(&text, "cwd")),
+        env.path("elsewhere").canonicalize().expect("canonical")
+    );
+    let command = dry_run_field(&text, "command");
+    assert!(command.starts_with("claude -- '"), "{command}");
+    assert!(
+        command.contains("Resume the pending work immediately")
+            && command.contains("Run tests first."),
+        "{command}"
+    );
+}
+
+#[test]
+fn from_fails_with_hint_when_recorded_cwd_is_gone() {
+    let env = Env::new();
+    env.add_claude_session("jjjj-session", &env.path("deleted-project"), "goal", 5);
+    let out = env.run(&["from", "claude", "jjjj", "--dry-run"]);
+    assert_fails_with(&out, "--no-cd");
+    assert!(
+        !env.handoffs().exists(),
+        "failed launch must not leave a handoff behind"
+    );
+}
+
+#[test]
+fn omarchy_launcher_errors_cleanly_when_absent() {
+    let env = Env::new();
+    env.add_claude_session("kkkk-session", &env.path("project"), "goal", 5);
+    let out = env.run(&["from", "claude", "--launcher", "omarchy", "--dry-run"]);
+    assert_fails_with(&out, "omarchy-agent");
+}
+
+#[cfg(unix)]
+#[test]
+fn omarchy_launcher_via_flag_or_env_builds_omarchy_command() {
+    let env = Env::new();
+    env.add_claude_session("llll-session", &env.path("project"), "goal", 5);
+    write_fake_binary(&env, "omarchy-agent", &env.path("omarchy-record"));
+
+    let flag = stdout(&env.run(&["from", "claude", "--launcher", "omarchy", "--dry-run"]));
+    assert!(
+        dry_run_field(&flag, "command")
+            .starts_with("omarchy-agent --inline --agent agy --prompt '"),
+        "{flag}"
+    );
+
+    let out = Command::new(env!("CARGO_BIN_EXE_relai"))
+        .args(["from", "claude", "--dry-run"])
+        .current_dir(env.path("project"))
+        .env_clear()
+        .env("HOME", env.path("home"))
+        .env("PATH", env.path("bin"))
+        .env("CLAUDE_CONFIG_DIR", env.path("claude"))
+        .env("AGY_HOME", env.path("agy"))
+        .env("RELAI_STATE_DIR", env.path("state"))
+        .env("RELAI_LAUNCHER", "omarchy")
+        .output()
+        .expect("run relai");
+    assert_ok(&out);
+    assert!(
+        dry_run_field(&stdout(&out), "command").starts_with("omarchy-agent "),
+        "{}",
+        stdout(&out)
+    );
+}
+
+#[test]
+fn open_dry_run_uses_given_handoff_target_and_cwd() {
+    let env = Env::new();
+    let handoff = env.path("project/notes.md");
+    fs::write(&handoff, "# handoff").expect("write handoff");
+
+    let out = env.run(&[
+        "open",
+        "notes.md",
+        "--to",
+        "agy",
+        "--cwd",
+        env.path("elsewhere").to_str().expect("utf8"),
+        "--dry-run",
+    ]);
+    assert_ok(&out);
+    let text = stdout(&out);
+    assert_eq!(
+        PathBuf::from(dry_run_field(&text, "cwd")),
+        env.path("elsewhere").canonicalize().expect("canonical")
+    );
+    assert_eq!(
+        PathBuf::from(dry_run_field(&text, "handoff")),
+        handoff.canonicalize().expect("canonical")
+    );
+    assert!(
+        dry_run_field(&text, "command").starts_with("agy --prompt-interactive '"),
+        "{text}"
+    );
+
+    assert_fails_with(
+        &env.run(&["open", "missing.md", "--to", "agy", "--dry-run"]),
+        "missing.md",
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn from_execs_target_harness_in_session_cwd_with_only_the_bootstrap_prompt() {
+    let env = Env::new();
+    env.add_claude_session(
+        "mmmm-session",
+        &env.path("project"),
+        "SECRET TRANSCRIPT TEXT",
+        5,
+    );
+    let record = env.path("agy-record");
+    write_fake_binary(&env, "agy", &record);
+
+    let out = env.run_in(&env.path("elsewhere"), &["from", "claude", "--all-dirs"]);
+    assert_ok(&out);
+    let recorded = fs::read_to_string(&record).expect("fake agy ran");
+    let (pwd, args) = recorded.split_once('\n').expect("pwd line");
+    assert_eq!(
+        PathBuf::from(pwd).canonicalize().expect("pwd"),
+        env.path("project").canonicalize().expect("project")
+    );
+    let args: Vec<&str> = args.split("\n---\n").filter(|a| !a.is_empty()).collect();
+    assert_eq!(args.len(), 2, "{args:?}");
+    assert_eq!(args[0], "--prompt-interactive");
+    assert!(
+        args[1].contains("wait for my confirmation") && !args[1].contains("SECRET TRANSCRIPT TEXT"),
+        "{}",
+        args[1]
+    );
+}
