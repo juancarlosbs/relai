@@ -1,7 +1,7 @@
 //! Helpers shared by adapters that turn local JSONL transcripts into turns.
 
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
@@ -12,12 +12,24 @@ use crate::models::{Role, ToolAction, Turn};
 
 pub(crate) const TITLE_MAX_CHARS: usize = 80;
 pub(crate) const ERROR_SUMMARY_MAX_CHARS: usize = 200;
+/// Tripwire: the longest line measured across 187 MB of real Claude Code and
+/// Antigravity transcripts was 1_459_541 bytes.
+const MAX_LINE_BYTES: usize = 64 * 1024 * 1024;
 
 /// Streams `path` line by line. Malformed lines (such as a trailing line cut
 /// short by a crash, or invalid UTF-8) are reported on stderr and skipped.
 pub(crate) fn read_jsonl_events(
     path: &Path,
     harness: &str,
+    on_event: impl FnMut(&Value),
+) -> Result<()> {
+    read_jsonl_events_capped(path, harness, MAX_LINE_BYTES, on_event)
+}
+
+fn read_jsonl_events_capped(
+    path: &Path,
+    harness: &str,
+    max_line_bytes: usize,
     mut on_event: impl FnMut(&Value),
 ) -> Result<()> {
     let file = File::open(path)
@@ -27,17 +39,29 @@ pub(crate) fn read_jsonl_events(
     let mut line_number = 0;
     loop {
         line.clear();
-        let read = reader.read_until(b'\n', &mut line).with_context(|| {
-            format!(
-                "failed to read line {} of {}",
-                line_number + 1,
-                path.display()
-            )
-        })?;
+        let budget = u64::try_from(max_line_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(1);
+        let read = (&mut reader)
+            .take(budget)
+            .read_until(b'\n', &mut line)
+            .with_context(|| {
+                format!(
+                    "failed to read line {} of {}",
+                    line_number + 1,
+                    path.display()
+                )
+            })?;
         if read == 0 {
             return Ok(());
         }
         line_number += 1;
+        if line.len() > max_line_bytes && line.last() != Some(&b'\n') {
+            bail!(
+                "line {line_number} of {} exceeds max_line_bytes={max_line_bytes} (longest line in real transcripts: 1459541 bytes); the transcript is likely corrupt",
+                path.display()
+            );
+        }
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
         }
@@ -218,4 +242,39 @@ pub(crate) fn modified_at(path: &Path) -> Result<DateTime<Utc>> {
 /// Resolves symlinks when the path exists; otherwise compares it as written.
 pub(crate) fn canonical(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+#[cfg(test)]
+mod tests {
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn line_longer_than_budget_fails_loudly_naming_the_budget() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        fs::write(&path, "{\"a\":1}\n{\"b\":\"0123456789\"}\n").expect("write");
+
+        let mut seen = 0;
+        let err = read_jsonl_events_capped(&path, "Test", 12, |_| seen += 1)
+            .expect_err("second line is over budget");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("max_line_bytes=12") && msg.contains("line 2"),
+            "{msg}"
+        );
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn line_exactly_at_budget_is_read() {
+        let dir = TempDir::new().expect("tempdir");
+        let path = dir.path().join("t.jsonl");
+        fs::write(&path, "{\"a\":1}\n{\"a\":2}").expect("write");
+
+        let mut seen = 0;
+        read_jsonl_events_capped(&path, "Test", 7, |_| seen += 1).expect("within budget");
+        assert_eq!(seen, 2);
+    }
 }
