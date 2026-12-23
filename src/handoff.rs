@@ -49,8 +49,8 @@ pub struct Touched {
     pub commands: Vec<String>,
 }
 
-/// Renders, optionally redacts, and privately writes a handoff into `dir`,
-/// returning the written path.
+/// Renders, optionally redacts, and privately writes a handoff into the
+/// private directory `dir`, returning the written path.
 pub fn create_handoff(
     session: &ExtractedSession,
     source: &str,
@@ -59,6 +59,20 @@ pub fn create_handoff(
     dir: &Path,
     now: DateTime<Utc>,
 ) -> Result<PathBuf> {
+    prepare_private_dir(dir)?;
+    let document = build_handoff(session, source, target, options, now);
+    let name = handoff_file_name(now, source, target, &session.summary.session_id);
+    write_handoff(dir, &name, &document)
+}
+
+/// Collects Git state, renders and (unless disabled) redacts the handoff.
+pub fn build_handoff(
+    session: &ExtractedSession,
+    source: &str,
+    target: &str,
+    options: &HandoffOptions,
+    now: DateTime<Utc>,
+) -> String {
     let git = options
         .include_git
         .then(|| match session.summary.cwd.as_deref() {
@@ -73,13 +87,11 @@ pub fn create_handoff(
         session
     };
     let document = render_handoff(session, source, target, git.as_ref(), options, now);
-    let document = if options.redact {
+    if options.redact {
         redact_secrets(&document).into_owned()
     } else {
         document
-    };
-    let name = handoff_file_name(now, source, target, &session.summary.session_id);
-    write_handoff(dir, &name, &document)
+    }
 }
 
 /// Redacts every turn before the transcript budget can cut a secret in half
@@ -507,12 +519,8 @@ fn sanitize(part: &str) -> String {
         .collect()
 }
 
-/// Writes `contents` to `dir/file_name` through a `0600` temp file in the same
-/// directory and an atomic rename; `dir` is created or tightened to `0700`.
-pub fn write_handoff(dir: &Path, file_name: &str, contents: &str) -> Result<PathBuf> {
-    if file_name.is_empty() || file_name.contains(['/', '\\']) || file_name.starts_with('.') {
-        bail!("invalid handoff file name {file_name:?}");
-    }
+/// Creates `dir` if needed and restricts it to its owner (`0700`).
+pub fn prepare_private_dir(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)
         .with_context(|| format!("failed to create handoffs directory {}", dir.display()))?;
     #[cfg(unix)]
@@ -520,6 +528,16 @@ pub fn write_handoff(dir: &Path, file_name: &str, contents: &str) -> Result<Path
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
             .with_context(|| format!("failed to set 0700 on {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+/// Writes `contents` to `dir/file_name` through a `0600` temp file in the same
+/// directory and an atomic rename. `dir` must exist; its permissions are left
+/// as they are.
+pub fn write_handoff(dir: &Path, file_name: &str, contents: &str) -> Result<PathBuf> {
+    if file_name.is_empty() || matches!(file_name, "." | "..") || file_name.contains(['/', '\\']) {
+        bail!("invalid handoff file name {file_name:?}");
     }
 
     let nanos = SystemTime::now()
@@ -1028,6 +1046,7 @@ mod tests {
         fs::create_dir_all(&dir).expect("precreate");
         fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).expect("loosen");
 
+        prepare_private_dir(&dir).expect("prepare");
         let path = write_handoff(&dir, "h.md", "# hello\n").expect("write");
         assert_eq!(path, dir.join("h.md"));
         assert_eq!(fs::read_to_string(&path).expect("read"), "# hello\n");
@@ -1039,6 +1058,21 @@ mod tests {
             .map(|e| e.expect("entry").file_name())
             .collect();
         assert_eq!(leftovers, vec![std::ffi::OsString::from("h.md")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_into_user_directory_keeps_its_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().expect("tempdir");
+        fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = write_handoff(dir.path(), ".hidden.md", "x").expect("write");
+        let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode(dir.path()), 0o755);
+        assert_eq!(mode(&path), 0o600);
+        assert!(write_handoff(dir.path(), "..", "x").is_err());
+        assert!(write_handoff(&dir.path().join("missing"), "h.md", "x").is_err());
     }
 
     #[test]
