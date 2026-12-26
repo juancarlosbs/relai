@@ -6,7 +6,9 @@
 //! generation, redaction, and CLI subcommands talk only to this trait so new
 //! harnesses can be added without modifying core logic.
 
+pub mod agy;
 pub mod claude;
+mod transcript;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -96,10 +98,9 @@ impl AdapterRegistry {
     }
 
     /// Creates a registry populated with all built-in adapters.
-    ///
-    /// `AgyAdapter` joins `ClaudeAdapter` here once it lands.
     pub fn with_defaults() -> Self {
         let mut registry = Self::new();
+        registry.register(Box::new(agy::AgyAdapter::new()));
         registry.register(Box::new(claude::ClaudeAdapter::new()));
         registry
     }
@@ -533,7 +534,7 @@ mod tests {
             .into_iter()
             .map(|a| a.name())
             .collect();
-        assert_eq!(names, vec!["claude"]);
+        assert_eq!(names, vec!["agy", "claude"]);
         assert!(AdapterRegistry::default().list().is_empty());
     }
 }
