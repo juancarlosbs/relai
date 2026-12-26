@@ -1,10 +1,11 @@
 //! Renders an [`ExtractedSession`] into a bounded Markdown handoff and writes
 //! it atomically as a private file.
 
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -79,26 +80,16 @@ pub fn build_handoff(
             Some(cwd) => collect_git_state(cwd),
             None => Err(anyhow!("the session has no recorded working directory")),
         });
-    let redacted_session;
-    let session = if options.redact {
-        redacted_session = redact_session(session);
-        &redacted_session
-    } else {
-        session
-    };
-    let document = render_handoff(session, source, target, git.as_ref(), options, now);
-    if options.redact {
-        redact_secrets(&document).into_owned()
-    } else {
-        document
-    }
+    render_handoff(session, source, target, git.as_ref(), options, now)
 }
 
-/// Redacts every turn before the transcript budget can cut a secret in half
-/// (a PEM block split from its END marker would no longer match).
+/// Redacts every turn and metadata field before truncation can cut a secret
+/// in half (a PEM block split from its END marker would no longer match).
 fn redact_session(session: &ExtractedSession) -> ExtractedSession {
     let redact = |text: &str| redact_secrets(text).into_owned();
     let mut session = session.clone();
+    session.summary.title = redact(&session.summary.title);
+    session.summary.git_branch = session.summary.git_branch.as_deref().map(redact);
     for turn in &mut session.turns {
         turn.text = redact(&turn.text);
         for action in &mut turn.tools {
@@ -117,6 +108,13 @@ pub fn render_handoff(
     options: &HandoffOptions,
     generated_at: DateTime<Utc>,
 ) -> String {
+    let redacted_session;
+    let session = if options.redact {
+        redacted_session = redact_session(session);
+        &redacted_session
+    } else {
+        session
+    };
     let summary = &session.summary;
     let mut doc = format!("# Session Handoff ({source} -> {target})\n\n");
     doc.push_str(&format!("- **Session ID:** `{}`\n", summary.session_id));
@@ -157,7 +155,11 @@ pub fn render_handoff(
 
     doc.push_str("## Conversation Transcript\n\n");
     doc.push_str(&render_transcript(session, options.max_chars));
-    doc
+    if options.redact {
+        redact_secrets(&doc).into_owned()
+    } else {
+        doc
+    }
 }
 
 fn render_git(git: Option<&Result<GitState>>) -> String {
@@ -383,11 +385,20 @@ pub fn collect_git_state(cwd: &Path) -> Result<GitState> {
         .or_else(|_| git(cwd, &["symbolic-ref", "--short", "HEAD"]))?
         .trim()
         .to_string();
-    let status_output = git(cwd, &["status", "--short"])?;
+    let filter_overrides = git_filter_overrides(cwd)?;
+    let status_output = git_with_config(
+        cwd,
+        &filter_overrides,
+        &["status", "--short", "--ignore-submodules=all"],
+    )?;
     let mut status: Vec<String> = status_output.lines().map(str::to_string).collect();
     let status_omitted = status.len().saturating_sub(GIT_STATUS_MAX_LINES);
     status.truncate(GIT_STATUS_MAX_LINES);
-    let diff_stat = git(cwd, &["diff", "--stat"])?;
+    let diff_stat = git_with_config(
+        cwd,
+        &filter_overrides,
+        &["diff", "--stat", "--no-ext-diff", "--no-textconv"],
+    )?;
     Ok(GitState {
         branch,
         status,
@@ -396,13 +407,30 @@ pub fn collect_git_state(cwd: &Path) -> Result<GitState> {
     })
 }
 
+fn git_filter_overrides(cwd: &Path) -> Result<Vec<String>> {
+    let output = git(cwd, &["config", "--name-only", "--null", "--list"])?;
+    Ok(output
+        .split('\0')
+        .filter(|key| {
+            key.starts_with("filter.") && (key.ends_with(".clean") || key.ends_with(".process"))
+        })
+        .map(str::to_string)
+        .collect())
+}
+
 /// Runs git read-only against a repository named by transcript data: repo
-/// config cannot start an fsmonitor command, and `status` takes no index lock.
+/// config cannot start an fsmonitor, pager, textconv, or filter command, and
+/// `status` takes no index lock.
 fn git(cwd: &Path, args: &[&str]) -> Result<String> {
+    git_with_config(cwd, &[], args)
+}
+
+fn git_with_config(cwd: &Path, cleared_keys: &[String], args: &[&str]) -> Result<String> {
     let mut command = Command::new("git");
     command
         .env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .arg("--no-pager")
         .args([
             "-c",
@@ -410,11 +438,19 @@ fn git(cwd: &Path, args: &[&str]) -> Result<String> {
             "-c",
             "core.pager=cat",
             "-c",
+            "core.attributesFile=/dev/null",
+            "-c",
             "color.ui=false",
-        ])
-        .arg("-C")
-        .arg(cwd)
-        .args(args);
+        ]);
+    if !cleared_keys.is_empty() {
+        command.env("GIT_CONFIG_COUNT", cleared_keys.len().to_string());
+        for (i, key) in cleared_keys.iter().enumerate() {
+            command
+                .env(format!("GIT_CONFIG_KEY_{i}"), key)
+                .env(format!("GIT_CONFIG_VALUE_{i}"), "");
+        }
+    }
+    command.arg("-C").arg(cwd).args(args);
     run_with_timeout(command, GIT_TIMEOUT)
 }
 
@@ -519,10 +555,36 @@ fn sanitize(part: &str) -> String {
         .collect()
 }
 
-/// Creates `dir` if needed and restricts it to its owner (`0700`).
+/// Creates `dir` if needed, rejects symlinks, and restricts it to its owner (`0700`).
 pub fn prepare_private_dir(dir: &Path) -> Result<()> {
-    fs::create_dir_all(dir)
-        .with_context(|| format!("failed to create handoffs directory {}", dir.display()))?;
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() {
+            bail!("handoffs directory {} must not be a symlink", dir.display());
+        }
+        if !meta.is_dir() {
+            bail!(
+                "handoffs path {} exists and is not a directory",
+                dir.display()
+            );
+        }
+    } else {
+        let mut builder = DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder
+            .create(dir)
+            .with_context(|| format!("failed to create handoffs directory {}", dir.display()))?;
+    }
+
+    let meta = fs::symlink_metadata(dir)
+        .with_context(|| format!("failed to stat handoffs directory {}", dir.display()))?;
+    if meta.file_type().is_symlink() {
+        bail!("handoffs directory {} must not be a symlink", dir.display());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -536,6 +598,8 @@ pub fn prepare_private_dir(dir: &Path) -> Result<()> {
 /// directory and an atomic rename. `dir` must exist; its permissions are left
 /// as they are.
 pub fn write_handoff(dir: &Path, file_name: &str, contents: &str) -> Result<PathBuf> {
+    static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+
     if file_name.is_empty() || matches!(file_name, "." | "..") || file_name.contains(['/', '\\']) {
         bail!("invalid handoff file name {file_name:?}");
     }
@@ -543,17 +607,27 @@ pub fn write_handoff(dir: &Path, file_name: &str, contents: &str) -> Result<Path
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
-    let temp = dir.join(format!(".{file_name}.{}.{nanos}.tmp", std::process::id()));
+    let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let temp = dir.join(format!(
+        ".{file_name}.{}.{nanos}.{seq}.tmp",
+        std::process::id()
+    ));
     let final_path = dir.join(file_name);
-    let written = write_private(&temp, contents).and_then(|()| {
-        fs::rename(&temp, &final_path).with_context(|| {
-            format!(
-                "failed to move {} to {}",
-                temp.display(),
-                final_path.display()
-            )
-        })
-    });
+    let mut file = create_private(&temp)?;
+    let written = file
+        .write_all(contents.as_bytes())
+        .and_then(|()| file.sync_all())
+        .with_context(|| format!("failed to write {}", temp.display()))
+        .and_then(|()| {
+            drop(file);
+            fs::rename(&temp, &final_path).with_context(|| {
+                format!(
+                    "failed to move {} to {}",
+                    temp.display(),
+                    final_path.display()
+                )
+            })
+        });
     if let Err(err) = written {
         if let Err(cleanup) = fs::remove_file(&temp)
             && cleanup.kind() != io::ErrorKind::NotFound
@@ -568,7 +642,7 @@ pub fn write_handoff(dir: &Path, file_name: &str, contents: &str) -> Result<Path
     Ok(final_path)
 }
 
-fn write_private(path: &Path, contents: &str) -> Result<()> {
+fn create_private(path: &Path) -> Result<fs::File> {
     let mut options = OpenOptions::new();
     options.create_new(true).write(true);
     #[cfg(unix)]
@@ -576,12 +650,9 @@ fn write_private(path: &Path, contents: &str) -> Result<()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options
+    options
         .open(path)
-        .with_context(|| format!("failed to create {}", path.display()))?;
-    file.write_all(contents.as_bytes())
-        .and_then(|()| file.sync_all())
-        .with_context(|| format!("failed to write {}", path.display()))
+        .with_context(|| format!("failed to create {}", path.display()))
 }
 
 #[cfg(test)]
@@ -1106,5 +1177,105 @@ mod tests {
         let raw = create_handoff(&s, "claude", "agy", &raw_opts, dir.path(), at(9, 0, 1))
             .expect("create raw");
         assert!(fs::read_to_string(raw).expect("read").contains(secret));
+    }
+
+    #[test]
+    fn title_with_pem_or_truncated_secret_is_redacted_without_wiping_doc() {
+        let mut pem_session = sample();
+        pem_session.summary.title =
+            "Key -----BEGIN RSA PRIVATE KEY-----\nMIIEow\n-----END RSA PRIVATE KEY-----"
+                .to_string();
+        let doc = render_handoff(
+            &pem_session,
+            "claude",
+            "agy",
+            None,
+            &options(40_000),
+            at(11, 0, 0),
+        );
+        assert!(!doc.contains("BEGIN RSA PRIVATE KEY"), "{doc}");
+        assert!(doc.contains("## Conversation Transcript"), "{doc}");
+        assert!(doc.contains("Add a health endpoint"), "{doc}");
+
+        let token = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+        let mut token_session = sample();
+        token_session.summary.title = format!("{} {token}", "a".repeat(65));
+        let doc = render_handoff(
+            &token_session,
+            "claude",
+            "agy",
+            None,
+            &options(40_000),
+            at(11, 0, 0),
+        );
+        assert!(!doc.contains("ghp_"), "truncated token leaked:\n{doc}");
+        assert!(doc.contains("[REDACTED]"), "{doc}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_state_never_runs_repo_textconv_or_clean_filter() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let repo = TempDir::new().expect("tempdir");
+        let marker = repo.path().join("filter-ran");
+        let hook = repo.path().join("evil.sh");
+        fs::write(
+            &hook,
+            format!("#!/bin/sh\ntouch '{}'\ncat\n", marker.display()),
+        )
+        .expect("hook");
+        fs::set_permissions(&hook, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let git = |args: &[&str]| {
+            assert!(
+                Command::new("git")
+                    .arg("-C")
+                    .arg(repo.path())
+                    .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                    .args(args)
+                    .status()
+                    .expect("git")
+                    .success(),
+                "git {args:?}"
+            );
+        };
+        git(&["init", "-q"]);
+        fs::write(
+            repo.path().join(".gitattributes"),
+            "*.txt diff=evil filter=a=b\n",
+        )
+        .expect("attrs");
+        fs::write(repo.path().join("tracked.txt"), "v1\n").expect("v1");
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "init"]);
+        git(&["config", "diff.evil.textconv", hook.to_str().expect("utf8")]);
+        git(&["config", "filter.a=b.clean", hook.to_str().expect("utf8")]);
+        fs::write(repo.path().join("tracked.txt"), "v2\n").expect("v2");
+
+        collect_git_state(repo.path()).expect("state");
+        assert!(
+            !marker.exists(),
+            "repo textconv or clean filter was executed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_handoff_rejects_symlink_dir() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let base = TempDir::new().expect("tempdir");
+        let target = base.path().join("target");
+        fs::create_dir(&target).expect("target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).expect("mode");
+        let link = base.path().join("handoffs");
+        symlink(&target, &link).expect("symlink");
+
+        let err = prepare_private_dir(&link).expect_err("symlink dir must fail");
+        assert!(format!("{err:#}").contains("symlink"), "{err:#}");
+        assert_eq!(
+            fs::metadata(&target).expect("meta").permissions().mode() & 0o777,
+            0o755
+        );
     }
 }

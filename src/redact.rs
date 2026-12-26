@@ -15,10 +15,13 @@ const TOKEN_REDACTED: &str = "${1}[REDACTED]";
 static SECRET_PATTERNS: LazyLock<Vec<(Regex, &'static str)>> = LazyLock::new(|| {
     [
         (
-            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*?-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----",
             REDACTED,
         ),
-        (r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*", REDACTED),
+        (
+            r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----.*",
+            REDACTED,
+        ),
         (r"(^|[^A-Za-z0-9])sk-ant-[A-Za-z0-9_-]{10,}", TOKEN_REDACTED),
         (r"(^|[^A-Za-z0-9])sk-[A-Za-z0-9_-]{20,}", TOKEN_REDACTED),
         (
@@ -125,6 +128,14 @@ mod tests {
     fn masks_unterminated_pem_block_through_end_of_text() {
         let text = "paste:\n-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASC";
         assert_eq!(redact_secrets(text), "paste:\n[REDACTED]");
+    }
+
+    #[test]
+    fn masks_pgp_private_key_block() {
+        let pgp = "export:\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOY\n-----END PGP PRIVATE KEY BLOCK-----\nend";
+        assert_eq!(redact_secrets(pgp), "export:\n[REDACTED]\nend");
+        let unterminated = "export:\n-----BEGIN PGP PRIVATE KEY BLOCK-----\nlQOY";
+        assert_eq!(redact_secrets(unterminated), "export:\n[REDACTED]");
     }
 
     #[test]
