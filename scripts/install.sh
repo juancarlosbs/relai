@@ -35,15 +35,19 @@ esac
 target="$arch_part-$os_part"
 asset="relai-$target.tar.gz"
 
-case "${RELAI_VERSION:-latest}" in
+version="${RELAI_VERSION:-latest}"
+case "$version" in
   latest) base="https://github.com/$repo/releases/latest/download" ;;
-  v*) base="https://github.com/$repo/releases/download/$RELAI_VERSION" ;;
-  *) base="https://github.com/$repo/releases/download/v$RELAI_VERSION" ;;
+  */* | *..* | *[!0-9A-Za-z._-]*)
+    fail "invalid RELAI_VERSION '$version' (expected 'latest' or a version like 0.1.0 / v0.1.0)"
+    ;;
+  v*) base="https://github.com/$repo/releases/download/$version" ;;
+  *) base="https://github.com/$repo/releases/download/v$version" ;;
 esac
 
 download() {
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 -o "$2" "$1"
+    curl -fsSLg --proto '=https' --tlsv1.2 -o "$2" "$1"
   elif command -v wget >/dev/null 2>&1; then
     wget -q -O "$2" "$1"
   else
@@ -81,7 +85,7 @@ actual="$(sha256_of "$work/$asset")"
 
 tar -xzf "$work/$asset" -C "$work" relai || fail "could not extract relai from $asset"
 mkdir -p "$install_dir"
-staged="$install_dir/.relai.install.$$"
+staged="$(mktemp "$install_dir/.relai.install.XXXXXX")"
 cp "$work/relai" "$staged"
 chmod 0755 "$staged"
 mv -f "$staged" "$install_dir/relai"

@@ -35,12 +35,7 @@ impl Release {
                 .arg(base.join("pkg"))
                 .arg("relai"),
         );
-        let sum = run_ok(
-            Command::new("shasum")
-                .args(["-a", "256"])
-                .arg(&tarball)
-                .current_dir(base.join("srv")),
-        );
+        let sum = sha256_in_dir(base.join("srv"), &tarball);
         fs::write(base.join("srv").join(format!("{tarball}.sha256")), sum).expect("write sum");
 
         let fake_curl = format!(
@@ -70,7 +65,7 @@ impl Release {
 
     fn install(&self, extra_env: &[(&str, &str)]) -> Output {
         let path = format!("{}:/usr/bin:/bin", self.path("bin").display());
-        let mut command = Command::new("/bin/dash");
+        let mut command = Command::new("/bin/sh");
         command
             .arg(SCRIPT)
             .env_clear()
@@ -82,6 +77,23 @@ impl Release {
         }
         command.output().expect("run install.sh")
     }
+}
+
+fn sha256_in_dir(dir: PathBuf, file: &str) -> Vec<u8> {
+    if let Ok(out) = Command::new("sha256sum")
+        .arg(file)
+        .current_dir(&dir)
+        .output()
+        && out.status.success()
+    {
+        return out.stdout;
+    }
+    run_ok(
+        Command::new("shasum")
+            .args(["-a", "256"])
+            .arg(file)
+            .current_dir(&dir),
+    )
 }
 
 fn run_ok(command: &mut Command) -> Vec<u8> {
@@ -202,4 +214,24 @@ fn rosetta_shell_on_apple_silicon_gets_the_native_binary() {
     assert!(out.status.success(), "{}", text(&out.stderr));
     let urls = fs::read_to_string(release.path("urls.log")).expect("urls");
     assert!(urls.contains("relai-aarch64-apple-darwin.tar.gz"), "{urls}");
+}
+
+#[test]
+fn invalid_version_is_rejected_before_download() {
+    let release = Release::new("x86_64-unknown-linux-musl");
+    release.fake_uname("Linux", "x86_64");
+    for bad in [
+        "v0/../../attacker/evil/releases/download/v1",
+        "../v0.1.0",
+        "v0.1.0?foo=bar",
+    ] {
+        let out = release.install(&[("RELAI_VERSION", bad)]);
+        assert!(!out.status.success(), "{bad} should fail");
+        assert!(
+            text(&out.stderr).contains("invalid RELAI_VERSION"),
+            "{bad}: {}",
+            text(&out.stderr)
+        );
+    }
+    assert!(!release.path("urls.log").exists(), "must not download");
 }
