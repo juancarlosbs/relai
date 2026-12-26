@@ -70,8 +70,8 @@ pub fn create_handoff(
 /// The summary is model output, so it is blockquoted like transcript turns:
 /// no heading form inside it can pose as one of the handoff's own sections.
 pub fn insert_executive_summary(document: &str, summary: &str) -> String {
-    let summary: Vec<String> = summary
-        .trim()
+    let normalized = summary.trim().replace("\r\n", "\n").replace('\r', "\n");
+    let summary: Vec<String> = normalized
         .lines()
         .map(|line| format!("> {line}").trim_end().to_string())
         .collect();
@@ -1366,6 +1366,17 @@ mod tests {
         assert_eq!(
             fs::metadata(&target).expect("meta").permissions().mode() & 0o777,
             0o755
+        );
+    }
+
+    #[test]
+    fn executive_summary_normalizes_bare_cr_inside_blockquote() {
+        let doc = "# Header\n\n## Workspace & Git State\n\nok\n";
+        let out = insert_executive_summary(doc, "- ok\r## Injected\r\rbody");
+        assert!(!out.contains('\r'), "bare CR leaked:\n{out:?}");
+        assert!(
+            out.contains("> - ok\n> ## Injected\n>\n> body"),
+            "bare CR escaped blockquote:\n{out}"
         );
     }
 }
