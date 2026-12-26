@@ -941,6 +941,32 @@ mod install_skill {
         let env = Env::new();
         assert_fails_with(&env.run(&["install-skill", "--targets", "nope"]), "nope");
     }
+
+    #[test]
+    fn install_skill_switches_from_symlink_to_copy_mode() {
+        let env = Env::new();
+        assert_ok(&env.run(&["install-skill"]));
+        let claude = claude_dir(&env);
+        assert!(
+            fs::symlink_metadata(&claude)
+                .expect("meta")
+                .file_type()
+                .is_symlink()
+        );
+
+        let switched = env.run(&["install-skill", "--mode", "copy", "--targets", "claude"]);
+        assert_ok(&switched);
+        let meta = fs::symlink_metadata(&claude).expect("meta after copy");
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "symlink should be replaced by real dir copy; stdout:\n{}",
+            stdout(&switched)
+        );
+        assert_eq!(
+            fs::read_to_string(claude.join("SKILL.md")).expect("read"),
+            SKILL
+        );
+    }
 }
 
 #[cfg(unix)]

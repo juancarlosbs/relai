@@ -4,7 +4,7 @@
 //! the whole run unchanged, and `--force` moves the conflicting entry aside
 //! to a timestamped backup instead of deleting it.
 
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -66,20 +66,22 @@ pub fn install(
 ) -> Result<()> {
     let canonical = canonical_dir(home);
     let mut steps = vec![plan_file(&canonical, &canonical)?];
-    let resolved_canonical = resolve_through_ancestors(&canonical)?;
+    let resolved_canonical = resolve_parent_through_ancestors(&canonical)?;
     for dir in targets {
-        steps.push(if resolve_through_ancestors(dir)? == resolved_canonical {
-            Step {
-                path: dir.clone(),
-                placement: Placement::File,
-                state: State::SameAsCanonical,
-            }
-        } else {
-            match mode {
-                InstallMode::Symlink => plan_link(dir, &canonical)?,
-                InstallMode::Copy => plan_file(dir, &canonical)?,
-            }
-        });
+        steps.push(
+            if resolve_parent_through_ancestors(dir)? == resolved_canonical {
+                Step {
+                    path: dir.clone(),
+                    placement: Placement::File,
+                    state: State::SameAsCanonical,
+                }
+            } else {
+                match mode {
+                    InstallMode::Symlink => plan_link(dir, &canonical)?,
+                    InstallMode::Copy => plan_file(dir, &canonical)?,
+                }
+            },
+        );
     }
 
     let conflicts: Vec<String> = steps
@@ -121,18 +123,18 @@ pub fn install(
             State::OtherMode | State::Conflict(_) => "replace",
         };
         if let State::Conflict(_) = step.state {
-            let backup = backup_path(&conflicting_entry(step), now)?;
+            let entry = conflicting_entry(step);
+            let backup = backup_path(&entry, now)?;
             writeln!(
                 out,
                 "{prefix}back up {} to {}",
-                conflicting_entry(step).display(),
+                entry.display(),
                 backup.display()
             )
             .context("failed to write to stdout")?;
             if !dry_run {
-                fs::rename(conflicting_entry(step), &backup).with_context(|| {
-                    format!("failed to back up {}", conflicting_entry(step).display())
-                })?;
+                fs::rename(&entry, &backup)
+                    .with_context(|| format!("failed to back up {}", entry.display()))?;
             }
         }
         writeln!(out, "{prefix}{verb} {what}").context("failed to write to stdout")?;
@@ -211,7 +213,13 @@ fn apply(step: &Step) -> Result<()> {
             fs::create_dir_all(path)
                 .with_context(|| format!("failed to create {}", path.display()))?;
             let file = path.join(SKILL_FILE);
-            fs::write(&file, HANDOFF_SKILL_MD)
+            let mut handle = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&file)
+                .with_context(|| format!("failed to create {}", file.display()))?;
+            handle
+                .write_all(HANDOFF_SKILL_MD.as_bytes())
                 .with_context(|| format!("failed to write {}", file.display()))
         }
         Placement::Link(to) => {
@@ -279,7 +287,14 @@ fn is_pristine_copy(dir: &Path) -> Result<bool> {
     if entries != [SKILL_FILE] {
         return Ok(false);
     }
-    Ok(read_if_exists(&dir.join(SKILL_FILE))?.as_deref() == Some(HANDOFF_SKILL_MD))
+    let skill = dir.join(SKILL_FILE);
+    let Ok(meta) = fs::symlink_metadata(&skill) else {
+        return Ok(false);
+    };
+    if !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    Ok(read_if_exists(&skill)?.as_deref() == Some(HANDOFF_SKILL_MD))
 }
 
 /// `<name>.relai-backup-<UTC timestamp>`, with `-<n>` added when a backup
@@ -299,6 +314,17 @@ fn backup_path(path: &Path, now: DateTime<Utc>) -> Result<PathBuf> {
         n += 1;
     }
     Ok(candidate)
+}
+
+/// Resolves `path`'s parent through symlinks without following a symlink at
+/// `path` itself, so symlinked parent directories (e.g. `.claude/skills` ->
+/// `.agents/skills`) alias canonical while a leaf symlink (`.../handoff`) still
+/// flows into mode-switch planning.
+fn resolve_parent_through_ancestors(path: &Path) -> Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => Ok(resolve_through_ancestors(parent)?.join(name)),
+        _ => resolve_through_ancestors(path),
+    }
 }
 
 /// `path` with its nearest existing ancestor resolved through symlinks, so
