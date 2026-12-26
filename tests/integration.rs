@@ -1,0 +1,405 @@
+use std::fs::{self, File};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+use std::time::{Duration, SystemTime};
+
+use tempfile::TempDir;
+
+struct Env {
+    root: TempDir,
+}
+
+impl Env {
+    fn new() -> Self {
+        let env = Self {
+            root: TempDir::new().expect("tempdir"),
+        };
+        for dir in ["bin", "home", "project", "elsewhere"] {
+            fs::create_dir_all(env.path(dir)).expect("create env dir");
+        }
+        env
+    }
+
+    fn path(&self, rel: &str) -> PathBuf {
+        self.root.path().join(rel)
+    }
+
+    fn run_in(&self, cwd: &Path, args: &[&str]) -> Output {
+        Command::new(env!("CARGO_BIN_EXE_relai"))
+            .args(args)
+            .current_dir(cwd)
+            .env_clear()
+            .env("HOME", self.path("home"))
+            .env("PATH", self.path("bin"))
+            .env("CLAUDE_CONFIG_DIR", self.path("claude"))
+            .env("AGY_HOME", self.path("agy"))
+            .env("RELAI_STATE_DIR", self.path("state"))
+            .output()
+            .expect("run relai")
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.run_in(&self.path("project"), args)
+    }
+
+    fn handoffs(&self) -> PathBuf {
+        self.path("state/handoffs")
+    }
+
+    fn add_claude_session(&self, id: &str, cwd: &Path, prompt: &str, age_secs: u64) {
+        let dir = self.path("claude/projects/p");
+        fs::create_dir_all(&dir).expect("project dir");
+        let line = serde_json::json!({
+            "type": "user",
+            "sessionId": id,
+            "cwd": cwd,
+            "timestamp": "2026-01-02T10:00:00Z",
+            "message": {"role": "user", "content": prompt},
+        });
+        let answer = serde_json::json!({
+            "type": "assistant",
+            "sessionId": id,
+            "timestamp": "2026-01-02T10:00:05Z",
+            "message": {"role": "assistant", "content": [{"type": "text", "text": format!("answer to {prompt}")}]},
+        });
+        let path = dir.join(format!("{id}.jsonl"));
+        fs::write(&path, format!("{line}\n{answer}\n")).expect("write session");
+        set_age(&path, age_secs);
+    }
+}
+
+fn set_age(path: &Path, age_secs: u64) {
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.set_modified(SystemTime::now() - Duration::from_secs(age_secs)))
+        .expect("set mtime");
+}
+
+fn stdout(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+fn stderr(output: &Output) -> String {
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
+fn assert_ok(output: &Output) {
+    assert!(
+        output.status.success(),
+        "exit {:?}\nstdout:\n{}\nstderr:\n{}",
+        output.status.code(),
+        stdout(output),
+        stderr(output)
+    );
+}
+
+fn assert_fails_with(output: &Output, needle: &str) {
+    assert_eq!(output.status.code(), Some(1), "stdout:\n{}", stdout(output));
+    assert!(
+        stderr(output).lines().any(|l| l.starts_with("error: ")),
+        "{}",
+        stderr(output)
+    );
+    assert!(stderr(output).contains(needle), "{}", stderr(output));
+}
+
+#[test]
+fn every_subcommand_has_help() {
+    let env = Env::new();
+    for (sub, needle) in [
+        ("adapters", "adapters"),
+        ("list", "--all-dirs"),
+        ("export", "--no-redact"),
+        ("clean", "--older-than-days"),
+    ] {
+        let out = env.run(&[sub, "--help"]);
+        assert_ok(&out);
+        assert!(
+            stdout(&out).contains(needle),
+            "{sub} --help:\n{}",
+            stdout(&out)
+        );
+    }
+}
+
+#[test]
+fn adapters_reports_availability_per_harness() {
+    let env = Env::new();
+    let out = env.run(&["adapters"]);
+    assert_ok(&out);
+    let text = stdout(&out);
+    let line = |name: &str| {
+        text.lines()
+            .find(|l| l.starts_with(name))
+            .unwrap_or_else(|| panic!("no {name} row:\n{text}"))
+            .to_string()
+    };
+    assert!(line("agy").ends_with("not found"), "{text}");
+    assert!(line("claude").ends_with("not found"), "{text}");
+
+    fs::create_dir_all(env.path("claude")).expect("claude dir");
+    let text = stdout(&env.run(&["adapters"]));
+    let claude = text
+        .lines()
+        .find(|l| l.starts_with("claude"))
+        .expect("claude row");
+    assert!(
+        claude.contains("Claude Code") && claude.ends_with("available"),
+        "{text}"
+    );
+}
+
+#[test]
+fn list_scopes_to_cwd_unless_all_dirs_and_respects_limit() {
+    let env = Env::new();
+    env.add_claude_session("aaaa-here-new", &env.path("project"), "here newer", 10);
+    env.add_claude_session("aaaa-here-old", &env.path("project"), "here older", 100);
+    env.add_claude_session(
+        "bbbb-elsewhere",
+        &env.path("elsewhere"),
+        "other project",
+        50,
+    );
+
+    let scoped = env.run(&["list"]);
+    assert_ok(&scoped);
+    let text = stdout(&scoped);
+    assert!(
+        text.contains("aaaa-here-new") && text.contains("aaaa-here-old"),
+        "{text}"
+    );
+    assert!(!text.contains("bbbb-elsewhere"), "{text}");
+    assert!(
+        text.find("aaaa-here-new") < text.find("aaaa-here-old"),
+        "newest first:\n{text}"
+    );
+
+    let all = stdout(&env.run(&["list", "--all-dirs", "--from", "claude"]));
+    assert!(all.contains("bbbb-elsewhere"), "{all}");
+
+    let limited = stdout(&env.run(&["list", "--all-dirs", "--limit", "1"]));
+    assert!(
+        limited.contains("aaaa-here-new") && !limited.contains("bbbb"),
+        "{limited}"
+    );
+}
+
+#[test]
+fn list_strips_terminal_control_sequences_from_titles() {
+    let env = Env::new();
+    env.add_claude_session(
+        "gggg-session",
+        &env.path("project"),
+        "\u{1b}]0;pwned\u{7}evil\u{1b}[2Jtitle",
+        5,
+    );
+    let out = env.run(&["list"]);
+    assert_ok(&out);
+    let text = stdout(&out);
+    assert!(
+        !text.chars().any(|c| c.is_control() && c != '\n'),
+        "{text:?}"
+    );
+    assert!(text.contains("pwned evil [2Jtitle"), "{text:?}");
+}
+
+#[test]
+fn list_without_sessions_explains_how_to_widen_the_search() {
+    let env = Env::new();
+    let out = env.run(&["list"]);
+    assert_ok(&out);
+    assert!(stdout(&out).is_empty(), "{}", stdout(&out));
+    assert!(stderr(&out).contains("--all-dirs"), "{}", stderr(&out));
+}
+
+#[test]
+fn list_fails_when_every_adapter_fails() {
+    let env = Env::new();
+    let out = Command::new(env!("CARGO_BIN_EXE_relai"))
+        .arg("list")
+        .current_dir(env.path("project"))
+        .env_clear()
+        .env("PATH", env.path("bin"))
+        .output()
+        .expect("run relai");
+    assert_fails_with(&out, "every adapter failed");
+}
+
+#[test]
+fn unknown_adapter_fails_listing_valid_names() {
+    let env = Env::new();
+    let out = env.run(&["list", "--from", "codex"]);
+    assert_fails_with(&out, "agy, claude");
+}
+
+#[cfg(unix)]
+#[test]
+fn export_writes_private_handoff_and_prints_only_its_path() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = Env::new();
+    env.add_claude_session(
+        "cccc-1234-session",
+        &env.path("project"),
+        "Add a health endpoint",
+        5,
+    );
+
+    let out = env.run(&["export", "--from", "claude"]);
+    assert_ok(&out);
+    let printed = stdout(&out);
+    assert_eq!(printed.lines().count(), 1, "{printed}");
+    let path = PathBuf::from(printed.trim());
+    assert_eq!(path.parent(), Some(env.handoffs().as_path()));
+    let mode = |p: &Path| fs::metadata(p).expect("meta").permissions().mode() & 0o777;
+    assert_eq!(mode(&path), 0o600);
+    assert_eq!(mode(&env.handoffs()), 0o700);
+
+    let doc = fs::read_to_string(&path).expect("read handoff");
+    assert!(
+        doc.starts_with("# Session Handoff (claude -> agy)"),
+        "{doc}"
+    );
+    assert!(
+        doc.contains("Add a health endpoint") && doc.contains("cccc-1234-session"),
+        "{doc}"
+    );
+}
+
+#[test]
+fn export_accepts_id_prefix_target_output_path_and_budget() {
+    let env = Env::new();
+    env.add_claude_session(
+        "dddd-5678-session",
+        &env.path("elsewhere"),
+        &"long prompt ".repeat(50),
+        5,
+    );
+    let output = env.path("out/handoff.md");
+    fs::create_dir_all(output.parent().expect("parent")).expect("out dir");
+
+    let out = env.run(&[
+        "export",
+        "--from",
+        "claude",
+        "dddd",
+        "--to",
+        "claude",
+        "--max-chars",
+        "200",
+        "-o",
+        output.to_str().expect("utf8"),
+    ]);
+    assert_ok(&out);
+    assert_eq!(PathBuf::from(stdout(&out).trim()), output);
+    let doc = fs::read_to_string(&output).expect("read");
+    assert!(
+        doc.starts_with("# Session Handoff (claude -> claude)"),
+        "{doc}"
+    );
+    let transcript = doc
+        .split("## Conversation Transcript\n\n")
+        .nth(1)
+        .expect("transcript");
+    assert!(
+        transcript.chars().count() <= 200,
+        "{}",
+        transcript.chars().count()
+    );
+}
+
+#[test]
+fn export_redacts_unless_no_redact() {
+    let env = Env::new();
+    let secret = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789";
+    env.add_claude_session(
+        "eeee-session",
+        &env.path("project"),
+        &format!("use {secret}"),
+        5,
+    );
+
+    let redacted = env.run(&["export", "--from", "claude"]);
+    assert_ok(&redacted);
+    let doc = fs::read_to_string(stdout(&redacted).trim()).expect("read");
+    assert!(!doc.contains(secret) && doc.contains("[REDACTED]"), "{doc}");
+
+    let raw = env.run(&["export", "--from", "claude", "--no-redact", "-o", "raw.md"]);
+    assert_ok(&raw);
+    assert!(
+        fs::read_to_string(env.path("project/raw.md"))
+            .expect("read")
+            .contains(secret)
+    );
+}
+
+#[test]
+fn export_without_matching_session_fails_with_hint() {
+    let env = Env::new();
+    env.add_claude_session("ffff-session", &env.path("elsewhere"), "elsewhere", 5);
+    assert_fails_with(&env.run(&["export", "--from", "claude"]), "--all-dirs");
+    assert_fails_with(&env.run(&["export", "--from", "claude", "zzzz"]), "zzzz");
+}
+
+#[test]
+fn clean_removes_only_old_handoffs_and_dry_run_keeps_them() {
+    let env = Env::new();
+    let dir = env.handoffs();
+    fs::create_dir_all(&dir).expect("handoffs dir");
+    for (name, age_days) in [("old.md", 40), ("new.md", 1), ("notes.txt", 40)] {
+        let path = dir.join(name);
+        fs::write(&path, "x").expect("write");
+        set_age(&path, age_days * 86_400);
+    }
+
+    let dry = env.run(&["clean", "--dry-run"]);
+    assert_ok(&dry);
+    assert!(
+        stdout(&dry).contains("would remove") && stdout(&dry).contains("old.md"),
+        "{}",
+        stdout(&dry)
+    );
+    assert!(!stdout(&dry).contains("new.md"), "{}", stdout(&dry));
+    assert!(dir.join("old.md").exists(), "dry run must not delete");
+
+    let real = env.run(&["clean"]);
+    assert_ok(&real);
+    assert!(!dir.join("old.md").exists());
+    assert!(dir.join("new.md").exists() && dir.join("notes.txt").exists());
+
+    let none = env.run(&["clean", "--older-than-days", "5"]);
+    assert_ok(&none);
+    assert!(stdout(&none).is_empty(), "{}", stdout(&none));
+}
+
+#[test]
+fn clean_without_state_dir_is_a_no_op() {
+    let env = Env::new();
+    let out = env.run(&["clean"]);
+    assert_ok(&out);
+    assert!(stderr(&out).contains("no handoffs"), "{}", stderr(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_rejects_symlinked_handoffs_dir() {
+    use std::os::unix::fs::symlink;
+
+    let env = Env::new();
+    let target = env.path("victim");
+    fs::create_dir_all(&target).expect("victim dir");
+    let victim_file = target.join("old.md");
+    fs::write(&victim_file, "keep").expect("write");
+    set_age(&victim_file, 40 * 86_400);
+
+    let handoffs = env.handoffs();
+    fs::create_dir_all(handoffs.parent().expect("parent")).expect("parent");
+    symlink(&target, &handoffs).expect("symlink");
+
+    assert_fails_with(&env.run(&["clean"]), "symlink");
+    assert!(
+        victim_file.exists(),
+        "symlink target file must not be deleted"
+    );
+}
