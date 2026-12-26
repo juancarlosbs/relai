@@ -8,7 +8,7 @@
 
 pub mod agy;
 pub mod claude;
-mod transcript;
+pub(crate) mod transcript;
 
 use std::collections::BTreeMap;
 use std::fmt;

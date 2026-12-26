@@ -1,7 +1,9 @@
 pub mod adapters;
+pub mod handoff;
 pub mod integrations;
 pub mod models;
 pub mod paths;
+pub mod redact;
 
 use anyhow::Result;
 use clap::Parser;

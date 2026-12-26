@@ -68,6 +68,16 @@ pub struct HandoffOptions {
     pub include_git: bool,
 }
 
+impl Default for HandoffOptions {
+    fn default() -> Self {
+        Self {
+            max_chars: crate::handoff::DEFAULT_MAX_CHARS,
+            redact: true,
+            include_git: true,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
