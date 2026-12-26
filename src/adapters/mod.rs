@@ -6,6 +6,8 @@
 //! generation, redaction, and CLI subcommands talk only to this trait so new
 //! harnesses can be added without modifying core logic.
 
+pub mod claude;
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -95,10 +97,11 @@ impl AdapterRegistry {
 
     /// Creates a registry populated with all built-in adapters.
     ///
-    /// Built-in adapters (`ClaudeAdapter` and `AgyAdapter`) will be registered
-    /// here as they are implemented.
+    /// `AgyAdapter` joins `ClaudeAdapter` here once it lands.
     pub fn with_defaults() -> Self {
-        Self::new()
+        let mut registry = Self::new();
+        registry.register(Box::new(claude::ClaudeAdapter::new()));
+        registry
     }
 
     /// Registers an adapter, replacing any existing adapter with the same
@@ -524,8 +527,13 @@ mod tests {
     }
 
     #[test]
-    fn with_defaults_and_default_start_empty_until_builtin_adapters_land() {
-        assert!(AdapterRegistry::with_defaults().list().is_empty());
+    fn with_defaults_registers_builtin_adapters_and_default_starts_empty() {
+        let names: Vec<&str> = AdapterRegistry::with_defaults()
+            .list()
+            .into_iter()
+            .map(|a| a.name())
+            .collect();
+        assert_eq!(names, vec!["claude"]);
         assert!(AdapterRegistry::default().list().is_empty());
     }
 }
