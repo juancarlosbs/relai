@@ -2,7 +2,7 @@
 
 use std::env;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -17,6 +17,8 @@ use crate::models::{
     BootstrapMode, ExtractedSession, HandoffOptions, LauncherMode, SessionSummary,
 };
 use crate::paths;
+use crate::picker;
+use crate::terminal;
 
 const SECONDS_PER_DAY: u64 = 86_400;
 
@@ -55,6 +57,9 @@ enum Command {
         from: String,
         /// Session id or unique prefix (default: newest session for the current directory)
         session_id: Option<String>,
+        /// Choose the session interactively from every directory (fzf if installed)
+        #[arg(short = 'p', long, conflicts_with = "session_id")]
+        pick: bool,
         /// Harness that will read the handoff (default: the other registered adapter)
         #[arg(long)]
         to: Option<String>,
@@ -77,6 +82,9 @@ enum Command {
         source: String,
         /// Session id or unique prefix (default: newest session for the current directory)
         session_id: Option<String>,
+        /// Choose the session interactively from every directory (fzf if installed)
+        #[arg(short = 'p', long, conflicts_with = "session_id")]
+        pick: bool,
         /// Harness to launch (default: the other registered adapter)
         #[arg(long)]
         to: Option<String>,
@@ -149,19 +157,24 @@ pub fn run() -> Result<()> {
         Command::Export {
             from,
             session_id,
+            pick,
             to,
             all_dirs,
             max_chars,
             no_redact,
             output,
         } => {
-            let picked = pick_session(
+            let Some(picked) = pick_session(
                 &registry,
                 &from,
                 session_id.as_deref(),
+                pick,
                 to.as_deref(),
                 all_dirs,
-            )?;
+            )?
+            else {
+                return Ok(());
+            };
             let path = write_handoff_for(
                 &picked,
                 &handoff_options(max_chars, no_redact),
@@ -172,6 +185,7 @@ pub fn run() -> Result<()> {
         Command::From {
             source,
             session_id,
+            pick,
             to,
             all_dirs,
             no_cd,
@@ -179,13 +193,17 @@ pub fn run() -> Result<()> {
             no_redact,
             launch,
         } => {
-            let picked = pick_session(
+            let Some(picked) = pick_session(
                 &registry,
                 &source,
                 session_id.as_deref(),
+                pick,
                 to.as_deref(),
                 all_dirs,
-            )?;
+            )?
+            else {
+                return Ok(());
+            };
             // Resolved and validated before writing, so a bad directory or missing
             // launcher leaves no orphan handoff.
             let cwd = launcher::resolve_session_cwd(
@@ -320,17 +338,7 @@ fn session_row(session: &SessionSummary) -> [String; 5] {
     ]
 }
 
-/// Cells come from transcripts; control characters (ESC, OSC, C1) could
-/// rewrite the terminal, so they become spaces and whitespace is collapsed.
-fn terminal_safe(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect::<String>()
-        .split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
+/// Cells pass through [`terminal::sanitize`]: they come from transcripts.
 fn write_table<const N: usize>(
     out: &mut impl Write,
     header: &[&str; N],
@@ -338,7 +346,7 @@ fn write_table<const N: usize>(
 ) -> Result<()> {
     let rows: Vec<Vec<String>> = rows
         .iter()
-        .map(|row| row.iter().map(|cell| terminal_safe(cell)).collect())
+        .map(|row| row.iter().map(|cell| terminal::sanitize(cell)).collect())
         .collect();
     let mut widths = header.map(|h| h.chars().count());
     for row in &rows {
@@ -401,15 +409,17 @@ struct PickedSession<'a> {
     session: ExtractedSession,
 }
 
-/// Resolves source and target adapters and extracts the requested session
-/// (or the newest one for the current directory).
+/// Resolves source and target adapters and extracts the requested session:
+/// the given id, the picked one, or the newest for the current directory.
+/// `None` means the user cancelled the picker.
 fn pick_session<'a>(
     registry: &'a AdapterRegistry,
     from: &str,
     session_id: Option<&str>,
+    pick: bool,
     to: Option<&str>,
     all_dirs: bool,
-) -> Result<PickedSession<'a>> {
+) -> Result<Option<PickedSession<'a>>> {
     let source = registry.get(from)?;
     let target = match to {
         Some(name) => registry.get(name)?,
@@ -417,14 +427,20 @@ fn pick_session<'a>(
     };
     let session_id = match session_id {
         Some(id) => id.to_string(),
-        None => newest_session_id(source, all_dirs)?,
+        None => match choose_session_id(source, all_dirs, pick)? {
+            Some(id) => id,
+            None => {
+                eprintln!("relai: no session picked; nothing written");
+                return Ok(None);
+            }
+        },
     };
     let session = source.extract_session(&session_id)?;
-    Ok(PickedSession {
+    Ok(Some(PickedSession {
         source,
         target,
         session,
-    })
+    }))
 }
 
 fn handoff_options(max_chars: usize, no_redact: bool) -> HandoffOptions {
@@ -468,20 +484,53 @@ fn write_handoff_for(
     handoff::write_handoff(dir, name, &document)
 }
 
-fn newest_session_id(source: &dyn HarnessAdapter, all_dirs: bool) -> Result<String> {
+/// The newest session for the current directory unless `pick` is set; the
+/// interactive picker over every directory when asked for, or when nothing
+/// matches here and a terminal is attached. Never prompts without a terminal.
+fn choose_session_id(
+    source: &dyn HarnessAdapter,
+    all_dirs: bool,
+    pick: bool,
+) -> Result<Option<String>> {
     let cwd = current_dir()?;
-    let sessions = source
-        .list_sessions(Some(&cwd), all_dirs)
-        .with_context(|| format!("failed to list {} sessions", source.display_name()))?;
-    match sessions.first() {
-        Some(newest) => Ok(newest.session_id.clone()),
-        None if all_dirs => bail!("no {} sessions found", source.display_name()),
-        None => bail!(
-            "no {} session found for {}; pass a session id or --all-dirs",
-            source.display_name(),
+    let name = source.display_name();
+    let interactive = io::stdin().is_terminal() && io::stdout().is_terminal();
+    let list = |all_dirs: bool| {
+        source
+            .list_sessions(Some(&cwd), all_dirs)
+            .with_context(|| format!("failed to list {name} sessions"))
+    };
+
+    if pick {
+        if !interactive {
+            bail!(
+                "--pick needs an interactive terminal; find the id with `relai list --all-dirs` and pass it instead"
+            );
+        }
+    } else {
+        if let Some(newest) = list(all_dirs)?.first() {
+            return Ok(Some(newest.session_id.clone()));
+        }
+        if all_dirs {
+            bail!("no {name} sessions found");
+        }
+        if !interactive {
+            bail!(
+                "no {name} session found for {}; pass a session id (see `relai list --all-dirs`), --all-dirs or --pick",
+                cwd.display()
+            );
+        }
+        eprintln!(
+            "relai: no {name} session for {}; pick one from any directory",
             cwd.display()
-        ),
+        );
     }
+
+    let sessions = list(true)?;
+    if sessions.is_empty() {
+        bail!("no {name} sessions found");
+    }
+    Ok(picker::choose(&sessions)?.map(|session| session.session_id.clone()))
 }
 
 fn clean(older_than_days: u64, dry_run: bool, out: &mut impl Write) -> Result<()> {
