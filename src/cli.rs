@@ -186,13 +186,20 @@ pub fn run() -> Result<()> {
                 to.as_deref(),
                 all_dirs,
             )?;
-            // Resolved before writing, so a bad directory leaves no orphan handoff.
+            // Resolved and validated before writing, so a bad directory or missing
+            // launcher leaves no orphan handoff.
             let cwd = launcher::resolve_session_cwd(
                 picked.session.summary.cwd.as_deref(),
                 no_cd,
                 &current_dir()?,
             )?;
+            let _ = launcher::launch_command_from_env(picked.target, "", launch.launcher)?;
             let path = write_handoff_for(&picked, &handoff_options(max_chars, no_redact), None)?;
+            let path = if path.is_absolute() {
+                path
+            } else {
+                current_dir()?.join(path)
+            };
             start(picked.target, path, cwd, &launch, &mut out)
         }
         Command::Open {
@@ -383,7 +390,7 @@ fn start(
     eprintln!(
         "relai: launching {} in {}",
         target.display_name(),
-        plan.cwd.display()
+        launcher::sanitize_terminal(&plan.cwd.display().to_string())
     );
     plan.exec()
 }

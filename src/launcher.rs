@@ -29,8 +29,8 @@ impl LaunchPlan {
         let command: Vec<String> = self.command.iter().map(|arg| shell_quote(arg)).collect();
         format!(
             "cwd: {}\nhandoff: {}\ncommand: {}\n",
-            self.cwd.display(),
-            self.handoff.display(),
+            sanitize_terminal(&self.cwd.display().to_string()),
+            sanitize_terminal(&self.handoff.display().to_string()),
             command.join(" ")
         )
     }
@@ -42,14 +42,25 @@ impl LaunchPlan {
             .command
             .split_first()
             .ok_or_else(|| anyhow!("launch command is empty"))?;
-        // Resolved before the chdir, so a relative PATH entry such as `.`
-        // can never pick up a binary planted in the session's directory.
+        // Resolved and absolutized before the chdir, so a relative PATH entry
+        // such as `.` or `./bin` can never pick up a binary planted in the
+        // session's directory.
         let resolved = paths::find_in_path(program).ok_or_else(|| {
             anyhow!("`{program}` was not found on PATH; install it or pick another --to target")
         })?;
+        let current = env::current_dir().context("failed to read current working directory")?;
+        let resolved = absolutize_program(resolved, &current);
         let mut command = Command::new(&resolved);
         command.args(args).current_dir(&self.cwd);
         launch(command, program, &self.cwd)
+    }
+}
+
+fn absolutize_program(resolved: PathBuf, current_dir: &Path) -> PathBuf {
+    if resolved.is_absolute() {
+        resolved
+    } else {
+        current_dir.join(resolved)
     }
 }
 
@@ -141,16 +152,22 @@ pub fn resolve_session_cwd(
         Some(dir) if dir.is_dir() => Ok(dir.to_path_buf()),
         Some(dir) => bail!(
             "the session's working directory {} no longer exists; pass --no-cd to launch in the current directory",
-            dir.display()
+            sanitize_terminal(&dir.display().to_string())
         ),
         None => {
             eprintln!(
                 "warning: the session has no recorded working directory; launching in {}",
-                current.display()
+                sanitize_terminal(&current.display().to_string())
             );
             Ok(current.to_path_buf())
         }
     }
+}
+
+pub(crate) fn sanitize_terminal(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 fn shell_quote(arg: &str) -> String {
@@ -159,10 +176,32 @@ fn shell_quote(arg: &str) -> String {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || "_-./:=@%+,".contains(c));
     if plain {
-        arg.to_string()
-    } else {
-        format!("'{}'", arg.replace('\'', "'\\''"))
+        return arg.to_string();
     }
+    if arg.chars().any(char::is_control) {
+        let mut out = String::from("$'");
+        for c in arg.chars() {
+            match c {
+                '\'' => out.push_str("\\'"),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if c.is_control() => {
+                    let code = c as u32;
+                    if code <= 0xff {
+                        out.push_str(&format!("\\x{code:02x}"));
+                    } else {
+                        out.push_str(&format!("\\u{code:04x}"));
+                    }
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('\'');
+        return out;
+    }
+    format!("'{}'", arg.replace('\'', "'\\''"))
 }
 
 #[cfg(test)]
@@ -273,6 +312,34 @@ mod tests {
         assert_eq!(
             plan.describe(),
             "cwd: /work dir\nhandoff: /h.md\ncommand: agy --prompt-interactive 'Read it'\\''s file'\n"
+        );
+    }
+
+    #[test]
+    fn dry_run_description_strips_or_escapes_terminal_control_sequences() {
+        let plan = LaunchPlan {
+            cwd: PathBuf::from("/work/\x1b[31mred"),
+            handoff: PathBuf::from("/h\rspoof.md"),
+            command: vec!["agy".into(), "line1\x1b[2J\rspoof".into()],
+        };
+        let desc = plan.describe();
+        assert!(
+            !desc.contains('\x1b') && !desc.contains('\r'),
+            "raw control chars leaked in describe(): {desc:?}"
+        );
+        assert!(desc.contains("$'line1\\x1b[2J\\rspoof'"), "{desc}");
+    }
+
+    #[test]
+    fn absolutize_program_anchors_relative_path_to_caller_cwd() {
+        let caller = Path::new("/caller/dir");
+        assert_eq!(
+            absolutize_program(PathBuf::from("./bin/agy"), caller),
+            PathBuf::from("/caller/dir/./bin/agy")
+        );
+        assert_eq!(
+            absolutize_program(PathBuf::from("/usr/local/bin/agy"), caller),
+            PathBuf::from("/usr/local/bin/agy")
         );
     }
 }
