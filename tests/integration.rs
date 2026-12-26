@@ -595,3 +595,26 @@ fn from_execs_target_harness_in_session_cwd_with_only_the_bootstrap_prompt() {
         args[1]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn clean_rejects_symlinked_handoffs_dir() {
+    use std::os::unix::fs::symlink;
+
+    let env = Env::new();
+    let target = env.path("victim");
+    fs::create_dir_all(&target).expect("victim dir");
+    let victim_file = target.join("old.md");
+    fs::write(&victim_file, "keep").expect("write");
+    set_age(&victim_file, 40 * 86_400);
+
+    let handoffs = env.handoffs();
+    fs::create_dir_all(handoffs.parent().expect("parent")).expect("parent");
+    symlink(&target, &handoffs).expect("symlink");
+
+    assert_fails_with(&env.run(&["clean"]), "symlink");
+    assert!(
+        victim_file.exists(),
+        "symlink target file must not be deleted"
+    );
+}

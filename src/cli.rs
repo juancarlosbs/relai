@@ -479,17 +479,28 @@ fn newest_session_id(source: &dyn HarnessAdapter, all_dirs: bool) -> Result<Stri
 
 fn clean(older_than_days: u64, dry_run: bool, out: &mut impl Write) -> Result<()> {
     let dir = paths::handoffs_dir()?;
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             eprintln!("no handoffs directory at {}", dir.display());
             return Ok(());
         }
         Err(err) => {
             return Err(err)
-                .with_context(|| format!("failed to read handoffs directory {}", dir.display()));
+                .with_context(|| format!("failed to stat handoffs directory {}", dir.display()));
         }
     };
+    if meta.file_type().is_symlink() {
+        bail!("handoffs directory {} must not be a symlink", dir.display());
+    }
+    if !meta.is_dir() {
+        bail!(
+            "handoffs path {} exists and is not a directory",
+            dir.display()
+        );
+    }
+    let entries = fs::read_dir(&dir)
+        .with_context(|| format!("failed to read handoffs directory {}", dir.display()))?;
     let age = Duration::from_secs(older_than_days.saturating_mul(SECONDS_PER_DAY));
     let cutoff = SystemTime::now()
         .checked_sub(age)
