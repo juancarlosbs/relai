@@ -18,6 +18,7 @@ use crate::models::{
 };
 use crate::paths;
 use crate::picker;
+use crate::summarize;
 use crate::terminal;
 
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -72,6 +73,9 @@ enum Command {
         /// Keep secrets and tokens instead of masking them
         #[arg(long)]
         no_redact: bool,
+        /// Ask the target harness's fast model to prepend an executive summary (sends the handoff to it)
+        #[arg(long)]
+        summarize: bool,
         /// Write the handoff here instead of the relai state directory
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
@@ -100,6 +104,9 @@ enum Command {
         /// Keep secrets and tokens instead of masking them
         #[arg(long)]
         no_redact: bool,
+        /// Ask the target harness's fast model to prepend an executive summary (sends the handoff to it)
+        #[arg(long)]
+        summarize: bool,
         #[command(flatten)]
         launch: LaunchArgs,
     },
@@ -162,6 +169,7 @@ pub fn run() -> Result<()> {
             all_dirs,
             max_chars,
             no_redact,
+            summarize,
             output,
         } => {
             let Some(picked) = pick_session(
@@ -178,6 +186,7 @@ pub fn run() -> Result<()> {
             let path = write_handoff_for(
                 &picked,
                 &handoff_options(max_chars, no_redact),
+                summarize,
                 output.as_deref(),
             )?;
             writeln!(out, "{}", path.display()).context("failed to write to stdout")
@@ -191,6 +200,7 @@ pub fn run() -> Result<()> {
             no_cd,
             max_chars,
             no_redact,
+            summarize,
             launch,
         } => {
             let Some(picked) = pick_session(
@@ -212,7 +222,12 @@ pub fn run() -> Result<()> {
                 &current_dir()?,
             )?;
             let _ = launcher::launch_command_from_env(picked.target, "", launch.launcher)?;
-            let path = write_handoff_for(&picked, &handoff_options(max_chars, no_redact), None)?;
+            let path = write_handoff_for(
+                &picked,
+                &handoff_options(max_chars, no_redact),
+                summarize,
+                None,
+            )?;
             let path = if path.is_absolute() {
                 path
             } else {
@@ -451,22 +466,25 @@ fn handoff_options(max_chars: usize, no_redact: bool) -> HandoffOptions {
     }
 }
 
-/// Writes the handoff into the private state directory, or to `output`.
+/// Writes the handoff into the private state directory, or to `output`,
+/// with an executive summary first when `summarize` is set.
 fn write_handoff_for(
     picked: &PickedSession<'_>,
     options: &HandoffOptions,
+    summarize: bool,
     output: Option<&Path>,
 ) -> Result<PathBuf> {
     let (source, target, now) = (picked.source.name(), picked.target.name(), Utc::now());
+    let mut document = handoff::build_handoff(&picked.session, source, target, options, now);
+    if summarize {
+        document = summarize::with_executive_summary(picked.target, document, options.redact);
+    }
     let Some(output) = output else {
-        return handoff::create_handoff(
-            &picked.session,
-            source,
-            target,
-            options,
-            &paths::handoffs_dir()?,
-            now,
-        );
+        let dir = paths::handoffs_dir()?;
+        handoff::prepare_private_dir(&dir)?;
+        let name =
+            handoff::handoff_file_name(now, source, target, &picked.session.summary.session_id);
+        return handoff::write_handoff(&dir, &name, &document);
     };
     let path = if output.is_absolute() {
         output.to_path_buf()
@@ -480,7 +498,6 @@ fn write_handoff_for(
     let dir = path
         .parent()
         .ok_or_else(|| anyhow!("output path {} has no parent directory", path.display()))?;
-    let document = handoff::build_handoff(&picked.session, source, target, options, now);
     handoff::write_handoff(dir, name, &document)
 }
 

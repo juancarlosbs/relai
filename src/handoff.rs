@@ -4,7 +4,7 @@
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
@@ -64,6 +64,22 @@ pub fn create_handoff(
     let document = build_handoff(session, source, target, options, now);
     let name = handoff_file_name(now, source, target, &session.summary.session_id);
     write_handoff(dir, &name, &document)
+}
+
+/// Puts `## Executive Summary` between the header and the first section.
+/// The summary is model output, so it is blockquoted like transcript turns:
+/// no heading form inside it can pose as one of the handoff's own sections.
+pub fn insert_executive_summary(document: &str, summary: &str) -> String {
+    let normalized = summary.trim().replace("\r\n", "\n").replace('\r', "\n");
+    let summary: Vec<String> = normalized
+        .lines()
+        .map(|line| format!("> {line}").trim_end().to_string())
+        .collect();
+    let section = format!("## Executive Summary\n\n{}\n\n", summary.join("\n"));
+    match document.find("\n## ") {
+        Some(index) => format!("{}{section}{}", &document[..=index], &document[index + 1..]),
+        None => format!("{}\n\n{section}", document.trim_end()),
+    }
 }
 
 /// Collects Git state, renders and (unless disabled) redacts the handoff.
@@ -451,20 +467,35 @@ fn git_with_config(cwd: &Path, cleared_keys: &[String], args: &[&str]) -> Result
         }
     }
     command.arg("-C").arg(cwd).args(args);
-    run_with_timeout(command, GIT_TIMEOUT)
+    run_with_timeout(
+        command,
+        &format!("git {}", args.join(" ")),
+        None,
+        GIT_TIMEOUT,
+    )
 }
 
-/// Runs `command`, returning stdout. Kills it and errors, naming the limit,
-/// when it outlives `timeout`; errors with stderr on a non-zero exit.
-pub fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<String> {
-    let label = format!("{command:?}");
+/// Runs `command` with `input` (if any) on stdin, returning stdout. Kills it
+/// and errors, naming the limit, when it outlives `timeout`; errors with
+/// stderr on a non-zero exit. Errors name the command as `label`.
+pub fn run_with_timeout(
+    mut command: Command,
+    label: &str,
+    input: Option<&[u8]>,
+    timeout: Duration,
+) -> Result<String> {
     command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command
         .spawn()
         .with_context(|| format!("failed to start {label}"))?;
+    let fed = feed(child.stdin.take(), input);
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
 
@@ -488,13 +519,38 @@ pub fn run_with_timeout(mut command: Command, timeout: Duration) -> Result<Strin
         thread::sleep(Duration::from_millis(10));
     };
 
-    let stdout = join_output(&stdout, &label, deadline, timeout)?;
+    let stdout = join_output(&stdout, label, deadline, timeout)?;
     if !status.success() {
-        let stderr = join_output(&stderr, &label, deadline, timeout)?;
+        let stderr = join_output(&stderr, label, deadline, timeout)?;
         let reason = stderr.lines().next().unwrap_or("no stderr output").trim();
         bail!("{label} exited with {status}: {reason}");
     }
+    match fed.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(Ok(())) => {}
+        // A child may finish without reading all of its input; its status decides.
+        Ok(Err(err)) if err.kind() == io::ErrorKind::BrokenPipe => {}
+        Ok(Err(err)) => {
+            return Err(err).with_context(|| format!("failed to write input to {label}"));
+        }
+        Err(_) => bail!("{label} did not take its input within the {timeout:?} timeout"),
+    }
     Ok(stdout)
+}
+
+/// Writes `input` to the child's stdin on its own thread, so a child that
+/// writes before it reads cannot deadlock against the caller.
+fn feed(stdin: Option<ChildStdin>, input: Option<&[u8]>) -> mpsc::Receiver<io::Result<()>> {
+    let (sender, receiver) = mpsc::channel();
+    let input = input.map(<[u8]>::to_vec);
+    thread::spawn(move || {
+        let result = match (stdin, input) {
+            (Some(mut stdin), Some(input)) => stdin.write_all(&input),
+            _ => Ok(()),
+        };
+        // The receiver is gone only when the caller already gave up on this child.
+        sender.send(result).ok();
+    });
+    receiver
 }
 
 /// Reads a pipe on its own thread, so a full pipe never blocks the child and
@@ -1071,7 +1127,8 @@ mod tests {
         let started = std::time::Instant::now();
         let mut cmd = Command::new("sh");
         cmd.args(["-c", "sleep 5 & echo started"]);
-        let err = run_with_timeout(cmd, Duration::from_millis(300)).expect_err("output held open");
+        let err = run_with_timeout(cmd, "test command", None, Duration::from_millis(300))
+            .expect_err("output held open");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "took {:?}",
@@ -1082,11 +1139,44 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn command_receives_large_stdin_input() {
+        let input = "x".repeat(200_000);
+        let out = run_with_timeout(
+            Command::new("wc"),
+            "wc",
+            Some(input.as_bytes()),
+            Duration::from_secs(5),
+        )
+        .expect("wc ran");
+        assert_eq!(out.split_whitespace().nth(2), Some("200000"), "{out}");
+        let out = run_with_timeout(
+            Command::new("true"),
+            "true",
+            Some(input.as_bytes()),
+            Duration::from_secs(5),
+        )
+        .expect("child that ignores stdin is not an error");
+        assert_eq!(out, "");
+    }
+
+    #[test]
+    fn executive_summary_goes_below_header_blockquoted() {
+        let doc = "# Session Handoff (claude -> agy)\n\n- **Session ID:** `x`\n\n## Workspace & Git State\n\nclean\n";
+        let out =
+            insert_executive_summary(doc, "\n# Plan\n ## Workspace\n\n- **Objective:** ship\n\n");
+        assert_eq!(
+            out,
+            "# Session Handoff (claude -> agy)\n\n- **Session ID:** `x`\n\n## Executive Summary\n\n> # Plan\n>  ## Workspace\n>\n> - **Objective:** ship\n\n## Workspace & Git State\n\nclean\n"
+        );
+    }
+
+    #[test]
     fn command_timeout_kills_hung_process_and_names_the_limit() {
         let started = std::time::Instant::now();
         let mut cmd = Command::new("sleep");
         cmd.arg("5");
-        let err = run_with_timeout(cmd, Duration::from_millis(100)).expect_err("must time out");
+        let err = run_with_timeout(cmd, "test command", None, Duration::from_millis(100))
+            .expect_err("must time out");
         assert!(
             started.elapsed() < Duration::from_secs(2),
             "took {:?}",
@@ -1276,6 +1366,17 @@ mod tests {
         assert_eq!(
             fs::metadata(&target).expect("meta").permissions().mode() & 0o777,
             0o755
+        );
+    }
+
+    #[test]
+    fn executive_summary_normalizes_bare_cr_inside_blockquote() {
+        let doc = "# Header\n\n## Workspace & Git State\n\nok\n";
+        let out = insert_executive_summary(doc, "- ok\r## Injected\r\rbody");
+        assert!(!out.contains('\r'), "bare CR leaked:\n{out:?}");
+        assert!(
+            out.contains("> - ok\n> ## Injected\n>\n> body"),
+            "bare CR escaped blockquote:\n{out}"
         );
     }
 }
