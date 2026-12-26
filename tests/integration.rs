@@ -762,6 +762,214 @@ fn from_summarize_uses_the_launch_target() {
 }
 
 #[cfg(unix)]
+mod install_skill {
+    use std::fs;
+    use std::path::PathBuf;
+
+    use super::*;
+
+    const SKILL: &str = include_str!("../skills/handoff/SKILL.md");
+
+    fn canonical(env: &Env) -> PathBuf {
+        env.path("home").join(".agents/skills/handoff")
+    }
+
+    fn claude_dir(env: &Env) -> PathBuf {
+        env.path("home").join(".claude/skills/handoff")
+    }
+
+    fn agy_dir(env: &Env) -> PathBuf {
+        env.path("home").join(".gemini/config/skills/handoff")
+    }
+
+    #[test]
+    fn install_skill_symlinks_every_adapter_to_the_canonical_copy() {
+        let env = Env::new();
+        assert_ok(&env.run(&["install-skill"]));
+        assert_eq!(
+            fs::read_to_string(canonical(&env).join("SKILL.md")).expect("canonical"),
+            SKILL
+        );
+        for dir in [claude_dir(&env), agy_dir(&env)] {
+            assert_eq!(
+                fs::read_link(&dir).expect("symlink"),
+                canonical(&env),
+                "{}",
+                dir.display()
+            );
+            assert_eq!(
+                fs::read_to_string(dir.join("SKILL.md")).expect("via link"),
+                SKILL
+            );
+        }
+
+        let again = env.run(&["install-skill"]);
+        assert_ok(&again);
+        assert_eq!(
+            stdout(&again)
+                .lines()
+                .filter(|l| l.starts_with("unchanged"))
+                .count(),
+            3,
+            "{}",
+            stdout(&again)
+        );
+    }
+
+    #[test]
+    fn install_skill_copy_mode_respects_targets() {
+        let env = Env::new();
+        assert_ok(&env.run(&["install-skill", "--mode", "copy", "--targets", "claude"]));
+        let installed = claude_dir(&env);
+        assert!(
+            !fs::symlink_metadata(&installed)
+                .expect("dir")
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(installed.join("SKILL.md")).expect("copy"),
+            SKILL
+        );
+        assert!(
+            fs::symlink_metadata(agy_dir(&env)).is_err(),
+            "agy not selected"
+        );
+        assert_ok(&env.run(&["install-skill", "--mode", "copy", "--targets", "claude"]));
+
+        assert_ok(&env.run(&["install-skill", "--targets", "claude"]));
+        assert_eq!(
+            fs::read_link(&installed).expect("pristine copy swapped for a link"),
+            canonical(&env)
+        );
+    }
+
+    #[test]
+    fn install_skill_refuses_to_overwrite_modified_files_without_force() {
+        let env = Env::new();
+        let edited = claude_dir(&env).join("SKILL.md");
+        fs::create_dir_all(claude_dir(&env)).expect("mkdir");
+        fs::write(&edited, "my own handoff skill").expect("write");
+
+        let out = env.run(&["install-skill"]);
+        assert_fails_with(&out, "--force");
+        assert!(
+            stderr(&out).contains(&claude_dir(&env).display().to_string()),
+            "{}",
+            stderr(&out)
+        );
+        assert!(
+            fs::symlink_metadata(canonical(&env)).is_err(),
+            "nothing written on conflict"
+        );
+        assert_eq!(
+            fs::read_to_string(&edited).expect("kept"),
+            "my own handoff skill"
+        );
+
+        let out = env.run(&["install-skill", "--force"]);
+        assert_ok(&out);
+        assert_eq!(
+            fs::read_link(claude_dir(&env)).expect("linked"),
+            canonical(&env)
+        );
+        let backup = fs::read_dir(env.path("home").join(".claude/skills"))
+            .expect("skills dir")
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .find(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with("handoff.relai-backup-"))
+            })
+            .expect("backup kept");
+        assert_eq!(
+            fs::read_to_string(backup.join("SKILL.md")).expect("backup"),
+            "my own handoff skill"
+        );
+    }
+
+    #[test]
+    fn install_skill_treats_a_skills_dir_aliasing_the_canonical_one_as_installed() {
+        let env = Env::new();
+        let agents_skills = env.path("home").join(".agents/skills");
+        fs::create_dir_all(&agents_skills).expect("mkdir");
+        fs::create_dir_all(env.path("home").join(".claude")).expect("mkdir");
+        std::os::unix::fs::symlink(&agents_skills, env.path("home").join(".claude/skills"))
+            .expect("alias");
+
+        for _ in 0..2 {
+            assert_ok(&env.run(&["install-skill", "--targets", "claude"]));
+            let meta = fs::symlink_metadata(canonical(&env)).expect("canonical kept");
+            assert!(meta.is_dir(), "canonical must stay a real directory");
+            assert_eq!(
+                fs::read_to_string(canonical(&env).join("SKILL.md")).expect("canonical"),
+                SKILL
+            );
+        }
+    }
+
+    #[test]
+    fn install_skill_treats_a_symlinked_skill_file_as_a_conflict() {
+        let env = Env::new();
+        let outside = env.path("outside-target");
+        fs::create_dir_all(claude_dir(&env)).expect("mkdir");
+        std::os::unix::fs::symlink(&outside, claude_dir(&env).join("SKILL.md"))
+            .expect("dangling link");
+        assert_fails_with(
+            &env.run(&["install-skill", "--mode", "copy", "--targets", "claude"]),
+            "--force",
+        );
+        assert!(
+            fs::symlink_metadata(&outside).is_err(),
+            "must not write through the link"
+        );
+    }
+
+    #[test]
+    fn install_skill_dry_run_changes_nothing() {
+        let env = Env::new();
+        let out = env.run(&["install-skill", "--dry-run"]);
+        assert_ok(&out);
+        assert!(stdout(&out).contains("would create"), "{}", stdout(&out));
+        assert!(fs::symlink_metadata(env.path("home").join(".agents")).is_err());
+        assert!(fs::symlink_metadata(env.path("home").join(".claude")).is_err());
+    }
+
+    #[test]
+    fn install_skill_rejects_unknown_targets() {
+        let env = Env::new();
+        assert_fails_with(&env.run(&["install-skill", "--targets", "nope"]), "nope");
+    }
+
+    #[test]
+    fn install_skill_switches_from_symlink_to_copy_mode() {
+        let env = Env::new();
+        assert_ok(&env.run(&["install-skill"]));
+        let claude = claude_dir(&env);
+        assert!(
+            fs::symlink_metadata(&claude)
+                .expect("meta")
+                .file_type()
+                .is_symlink()
+        );
+
+        let switched = env.run(&["install-skill", "--mode", "copy", "--targets", "claude"]);
+        assert_ok(&switched);
+        let meta = fs::symlink_metadata(&claude).expect("meta after copy");
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "symlink should be replaced by real dir copy; stdout:\n{}",
+            stdout(&switched)
+        );
+        assert_eq!(
+            fs::read_to_string(claude.join("SKILL.md")).expect("read"),
+            SKILL
+        );
+    }
+}
+
+#[cfg(unix)]
 #[test]
 fn clean_rejects_symlinked_handoffs_dir() {
     use std::os::unix::fs::symlink;
