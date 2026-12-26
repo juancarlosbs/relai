@@ -941,4 +941,53 @@ mod install_skill {
         let env = Env::new();
         assert_fails_with(&env.run(&["install-skill", "--targets", "nope"]), "nope");
     }
+
+    #[test]
+    fn install_skill_switches_from_symlink_to_copy_mode() {
+        let env = Env::new();
+        assert_ok(&env.run(&["install-skill"]));
+        let claude = claude_dir(&env);
+        assert!(
+            fs::symlink_metadata(&claude)
+                .expect("meta")
+                .file_type()
+                .is_symlink()
+        );
+
+        let switched = env.run(&["install-skill", "--mode", "copy", "--targets", "claude"]);
+        assert_ok(&switched);
+        let meta = fs::symlink_metadata(&claude).expect("meta after copy");
+        assert!(
+            meta.is_dir() && !meta.file_type().is_symlink(),
+            "symlink should be replaced by real dir copy; stdout:\n{}",
+            stdout(&switched)
+        );
+        assert_eq!(
+            fs::read_to_string(claude.join("SKILL.md")).expect("read"),
+            SKILL
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn clean_rejects_symlinked_handoffs_dir() {
+    use std::os::unix::fs::symlink;
+
+    let env = Env::new();
+    let target = env.path("victim");
+    fs::create_dir_all(&target).expect("victim dir");
+    let victim_file = target.join("old.md");
+    fs::write(&victim_file, "keep").expect("write");
+    set_age(&victim_file, 40 * 86_400);
+
+    let handoffs = env.handoffs();
+    fs::create_dir_all(handoffs.parent().expect("parent")).expect("parent");
+    symlink(&target, &handoffs).expect("symlink");
+
+    assert_fails_with(&env.run(&["clean"]), "symlink");
+    assert!(
+        victim_file.exists(),
+        "symlink target file must not be deleted"
+    );
 }
