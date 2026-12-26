@@ -7,6 +7,7 @@ pub mod models;
 pub mod paths;
 pub mod picker;
 pub mod redact;
+pub mod skill;
 pub mod summarize;
 pub mod terminal;
 
