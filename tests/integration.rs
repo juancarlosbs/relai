@@ -596,6 +596,50 @@ fn from_execs_target_harness_in_session_cwd_with_only_the_bootstrap_prompt() {
     );
 }
 
+#[test]
+fn pick_without_a_terminal_fails_fast_pointing_at_list() {
+    let env = Env::new();
+    env.add_claude_session("nnnn-session", &env.path("project"), "goal", 5);
+    for args in [
+        &["export", "--from", "claude", "-p"][..],
+        &["from", "claude", "--pick", "--dry-run"][..],
+    ] {
+        let out = env.run(args);
+        assert_fails_with(&out, "relai list --all-dirs");
+        assert!(
+            stderr(&out).contains("interactive terminal"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    assert!(
+        !env.handoffs().exists(),
+        "no handoff without a picked session"
+    );
+}
+
+#[test]
+fn pick_conflicts_with_an_explicit_session_id() {
+    let env = Env::new();
+    let out = env.run(&["export", "--from", "claude", "-p", "abcd"]);
+    assert_eq!(out.status.code(), Some(2), "{}", stderr(&out));
+    assert!(
+        stderr(&out).contains("cannot be used with"),
+        "{}",
+        stderr(&out)
+    );
+}
+
+#[test]
+fn missing_cwd_session_without_a_terminal_points_at_list() {
+    let env = Env::new();
+    env.add_claude_session("oooo-session", &env.path("elsewhere"), "goal", 5);
+    assert_fails_with(
+        &env.run(&["export", "--from", "claude"]),
+        "relai list --all-dirs",
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn clean_rejects_symlinked_handoffs_dir() {
