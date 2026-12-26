@@ -641,6 +641,127 @@ fn missing_cwd_session_without_a_terminal_points_at_list() {
 }
 
 #[cfg(unix)]
+fn write_fake_summarizer(env: &Env, name: &str, body: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let path = env.path("bin").join(name);
+    fs::write(&path, format!("#!/bin/sh\n{body}\n")).expect("write fake summarizer");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+#[cfg(unix)]
+#[test]
+fn summarize_prepends_target_model_summary_fed_through_stdin() {
+    let env = Env::new();
+    env.add_claude_session(
+        "pppp-session",
+        &env.path("project"),
+        "SECRET TRANSCRIPT TEXT",
+        5,
+    );
+    let stdin_copy = env.path("summarizer-stdin");
+    let args_copy = env.path("summarizer-args");
+    write_fake_summarizer(
+        &env,
+        "agy",
+        &format!(
+            "printf '%s\\n' \"$@\" > '{}'\n/bin/cat > '{}'\nprintf -- '- **Objective:** ship it ghp_%s\\n' 0123456789abcdefghijklmnopqrstuvwxyz",
+            args_copy.display(),
+            stdin_copy.display()
+        ),
+    );
+
+    let out = env.run(&["export", "--from", "claude", "--summarize"]);
+    assert_ok(&out);
+    let handoff = fs::read_to_string(stdout(&out).trim()).expect("read handoff");
+    let summary = handoff
+        .find("## Executive Summary")
+        .expect("summary section");
+    let workspace = handoff
+        .find("## Workspace & Git State")
+        .expect("workspace section");
+    assert!(
+        handoff.starts_with("# Session Handoff") && summary < workspace,
+        "{handoff}"
+    );
+    assert!(handoff.contains("> - **Objective:** ship it"), "{handoff}");
+    assert!(
+        !handoff.contains("ghp_0123456789"),
+        "summary must be redacted: {handoff}"
+    );
+
+    let fed = fs::read_to_string(&stdin_copy).expect("summarizer stdin");
+    assert!(
+        fed.starts_with("# Session Handoff") && fed.contains("SECRET TRANSCRIPT TEXT"),
+        "{fed}"
+    );
+    let args = fs::read_to_string(&args_copy).expect("summarizer args");
+    assert!(args.starts_with("-p\n--model\nflash\n"), "{args}");
+    assert!(
+        !args.contains("SECRET TRANSCRIPT TEXT"),
+        "transcript leaked into argv: {args}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn summarize_failure_or_missing_binary_keeps_the_deterministic_handoff() {
+    let env = Env::new();
+    env.add_claude_session("qqqq-session", &env.path("project"), "goal", 5);
+    let assert_fallback = |out: &Output| {
+        assert_ok(out);
+        let err = stderr(out);
+        let warnings = err.lines().filter(|l| l.contains("--summarize")).count();
+        assert_eq!(warnings, 1, "{err}");
+        let handoff = fs::read_to_string(stdout(out).trim()).expect("read handoff");
+        assert!(
+            handoff.contains("## Workspace & Git State")
+                && !handoff.contains("## Executive Summary"),
+            "{handoff}"
+        );
+    };
+
+    assert_fallback(&env.run(&["export", "--from", "claude", "--summarize"]));
+    write_fake_summarizer(
+        &env,
+        "agy",
+        "/bin/cat >/dev/null; echo 'quota exceeded' >&2; exit 3",
+    );
+    let out = env.run(&["export", "--from", "claude", "--summarize"]);
+    assert_fallback(&out);
+    assert!(stderr(&out).contains("quota exceeded"), "{}", stderr(&out));
+    write_fake_summarizer(&env, "agy", "/bin/cat >/dev/null");
+    assert_fallback(&env.run(&["export", "--from", "claude", "--summarize"]));
+}
+
+#[cfg(unix)]
+#[test]
+fn from_summarize_uses_the_launch_target() {
+    let env = Env::new();
+    env.add_claude_session("rrrr-session", &env.path("project"), "goal", 5);
+    write_fake_summarizer(
+        &env,
+        "claude",
+        "/bin/cat >/dev/null; echo '- **Next Step:** test'",
+    );
+    let out = env.run(&[
+        "from",
+        "claude",
+        "--to",
+        "claude",
+        "--summarize",
+        "--dry-run",
+    ]);
+    assert_ok(&out);
+    let handoff = PathBuf::from(dry_run_field(&stdout(&out), "handoff"));
+    let text = fs::read_to_string(handoff).expect("read handoff");
+    assert!(
+        text.contains("## Executive Summary\n\n> - **Next Step:** test"),
+        "{text}"
+    );
+}
+
+#[cfg(unix)]
 #[test]
 fn clean_rejects_symlinked_handoffs_dir() {
     use std::os::unix::fs::symlink;
