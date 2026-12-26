@@ -8,11 +8,14 @@ use std::time::{Duration, SystemTime};
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{Local, Utc};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 
 use crate::adapters::{AdapterRegistry, HarnessAdapter};
 use crate::handoff::{self, DEFAULT_MAX_CHARS};
-use crate::models::{HandoffOptions, SessionSummary};
+use crate::launcher::{self, LaunchPlan};
+use crate::models::{
+    BootstrapMode, ExtractedSession, HandoffOptions, LauncherMode, SessionSummary,
+};
 use crate::paths;
 
 const SECONDS_PER_DAY: u64 = 86_400;
@@ -68,6 +71,43 @@ enum Command {
         #[arg(short = 'o', long = "output")]
         output: Option<PathBuf>,
     },
+    /// Hand a session off: write the handoff and launch the target harness in the session's directory
+    From {
+        /// Adapter the session comes from
+        source: String,
+        /// Session id or unique prefix (default: newest session for the current directory)
+        session_id: Option<String>,
+        /// Harness to launch (default: the other registered adapter)
+        #[arg(long)]
+        to: Option<String>,
+        /// Pick the newest session from any directory when no id is given
+        #[arg(long)]
+        all_dirs: bool,
+        /// Launch in the current directory instead of the session's
+        #[arg(long)]
+        no_cd: bool,
+        /// Character budget for the conversation transcript
+        #[arg(long, default_value_t = DEFAULT_MAX_CHARS)]
+        max_chars: usize,
+        /// Keep secrets and tokens instead of masking them
+        #[arg(long)]
+        no_redact: bool,
+        #[command(flatten)]
+        launch: LaunchArgs,
+    },
+    /// Launch a harness on an existing handoff file
+    Open {
+        /// Handoff Markdown file to open
+        handoff: PathBuf,
+        /// Harness to launch
+        #[arg(long)]
+        to: String,
+        /// Directory to launch in (default: the current directory)
+        #[arg(long)]
+        cwd: Option<PathBuf>,
+        #[command(flatten)]
+        launch: LaunchArgs,
+    },
     /// Delete old handoff files from the relai state directory
     Clean {
         /// Remove handoffs last modified more than this many days ago
@@ -77,6 +117,22 @@ enum Command {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Debug, Args)]
+struct LaunchArgs {
+    /// Let the target agent resume immediately instead of summarizing and waiting
+    #[arg(long)]
+    auto: bool,
+    /// Extra instruction appended to the bootstrap prompt
+    #[arg(long)]
+    extra_prompt: Option<String>,
+    /// How to start the target harness
+    #[arg(long, value_enum, env = "RELAI_LAUNCHER", default_value_t = LauncherMode::Direct)]
+    launcher: LauncherMode,
+    /// Write the handoff and print the launch plan without launching
+    #[arg(long)]
+    dry_run: bool,
 }
 
 pub fn run() -> Result<()> {
@@ -99,20 +155,72 @@ pub fn run() -> Result<()> {
             no_redact,
             output,
         } => {
-            let request = ExportRequest {
-                from: &from,
-                session_id: session_id.as_deref(),
-                to: to.as_deref(),
+            let picked = pick_session(
+                &registry,
+                &from,
+                session_id.as_deref(),
+                to.as_deref(),
                 all_dirs,
-                options: HandoffOptions {
-                    max_chars,
-                    redact: !no_redact,
-                    include_git: true,
-                },
-                output: output.as_deref(),
-            };
-            let path = export(&registry, &request)?;
+            )?;
+            let path = write_handoff_for(
+                &picked,
+                &handoff_options(max_chars, no_redact),
+                output.as_deref(),
+            )?;
             writeln!(out, "{}", path.display()).context("failed to write to stdout")
+        }
+        Command::From {
+            source,
+            session_id,
+            to,
+            all_dirs,
+            no_cd,
+            max_chars,
+            no_redact,
+            launch,
+        } => {
+            let picked = pick_session(
+                &registry,
+                &source,
+                session_id.as_deref(),
+                to.as_deref(),
+                all_dirs,
+            )?;
+            // Resolved and validated before writing, so a bad directory or missing
+            // launcher leaves no orphan handoff.
+            let cwd = launcher::resolve_session_cwd(
+                picked.session.summary.cwd.as_deref(),
+                no_cd,
+                &current_dir()?,
+            )?;
+            let _ = launcher::launch_command_from_env(picked.target, "", launch.launcher)?;
+            let path = write_handoff_for(&picked, &handoff_options(max_chars, no_redact), None)?;
+            let path = if path.is_absolute() {
+                path
+            } else {
+                current_dir()?.join(path)
+            };
+            start(picked.target, path, cwd, &launch, &mut out)
+        }
+        Command::Open {
+            handoff,
+            to,
+            cwd,
+            launch,
+        } => {
+            let target = registry.get(&to)?;
+            let handoff = fs::canonicalize(&handoff)
+                .with_context(|| format!("cannot open handoff file {}", handoff.display()))?;
+            if !handoff.is_file() {
+                bail!("handoff {} is not a file", handoff.display());
+            }
+            let cwd = match cwd {
+                Some(dir) if dir.is_dir() => fs::canonicalize(&dir)
+                    .with_context(|| format!("cannot resolve --cwd {}", dir.display()))?,
+                Some(dir) => bail!("--cwd {} is not a directory", dir.display()),
+                None => current_dir()?,
+            };
+            start(target, handoff, cwd, &launch, &mut out)
         }
         Command::Clean {
             older_than_days,
@@ -257,60 +365,107 @@ fn write_table<const N: usize>(
     Ok(())
 }
 
-struct ExportRequest<'a> {
-    from: &'a str,
-    session_id: Option<&'a str>,
-    to: Option<&'a str>,
-    all_dirs: bool,
-    options: HandoffOptions,
-    output: Option<&'a Path>,
+fn start(
+    target: &dyn HarnessAdapter,
+    handoff: PathBuf,
+    cwd: PathBuf,
+    launch: &LaunchArgs,
+    out: &mut impl Write,
+) -> Result<()> {
+    let mode = if launch.auto {
+        BootstrapMode::Auto
+    } else {
+        BootstrapMode::Safe
+    };
+    let prompt = launcher::bootstrap_prompt(&handoff, mode, launch.extra_prompt.as_deref());
+    let plan = LaunchPlan {
+        command: launcher::launch_command_from_env(target, &prompt, launch.launcher)?,
+        cwd,
+        handoff,
+    };
+    if launch.dry_run {
+        return write!(out, "{}", plan.describe()).context("failed to write to stdout");
+    }
+    out.flush().context("failed to flush stdout")?;
+    eprintln!(
+        "relai: launching {} in {}",
+        target.display_name(),
+        launcher::sanitize_terminal(&plan.cwd.display().to_string())
+    );
+    plan.exec()
 }
 
-fn export(registry: &AdapterRegistry, request: &ExportRequest<'_>) -> Result<PathBuf> {
-    let source = registry.get(request.from)?;
-    let target = match request.to {
+struct PickedSession<'a> {
+    source: &'a dyn HarnessAdapter,
+    target: &'a dyn HarnessAdapter,
+    session: ExtractedSession,
+}
+
+/// Resolves source and target adapters and extracts the requested session
+/// (or the newest one for the current directory).
+fn pick_session<'a>(
+    registry: &'a AdapterRegistry,
+    from: &str,
+    session_id: Option<&str>,
+    to: Option<&str>,
+    all_dirs: bool,
+) -> Result<PickedSession<'a>> {
+    let source = registry.get(from)?;
+    let target = match to {
         Some(name) => registry.get(name)?,
         None => registry.default_target_for(source.name())?,
     };
-    let session_id = match request.session_id {
+    let session_id = match session_id {
         Some(id) => id.to_string(),
-        None => newest_session_id(source, request.all_dirs)?,
+        None => newest_session_id(source, all_dirs)?,
     };
     let session = source.extract_session(&session_id)?;
-    let now = Utc::now();
+    Ok(PickedSession {
+        source,
+        target,
+        session,
+    })
+}
 
-    match request.output {
-        None => handoff::create_handoff(
-            &session,
-            source.name(),
-            target.name(),
-            &request.options,
+fn handoff_options(max_chars: usize, no_redact: bool) -> HandoffOptions {
+    HandoffOptions {
+        max_chars,
+        redact: !no_redact,
+        include_git: true,
+    }
+}
+
+/// Writes the handoff into the private state directory, or to `output`.
+fn write_handoff_for(
+    picked: &PickedSession<'_>,
+    options: &HandoffOptions,
+    output: Option<&Path>,
+) -> Result<PathBuf> {
+    let (source, target, now) = (picked.source.name(), picked.target.name(), Utc::now());
+    let Some(output) = output else {
+        return handoff::create_handoff(
+            &picked.session,
+            source,
+            target,
+            options,
             &paths::handoffs_dir()?,
             now,
-        ),
-        Some(path) => {
-            let path = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                current_dir()?.join(path)
-            };
-            let document = handoff::build_handoff(
-                &session,
-                source.name(),
-                target.name(),
-                &request.options,
-                now,
-            );
-            let name = path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .ok_or_else(|| anyhow!("output path {} has no file name", path.display()))?;
-            let dir = path
-                .parent()
-                .ok_or_else(|| anyhow!("output path {} has no parent directory", path.display()))?;
-            handoff::write_handoff(dir, name, &document)
-        }
-    }
+        );
+    };
+    let path = if output.is_absolute() {
+        output.to_path_buf()
+    } else {
+        current_dir()?.join(output)
+    };
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| anyhow!("output path {} has no file name", path.display()))?;
+    let dir = path
+        .parent()
+        .ok_or_else(|| anyhow!("output path {} has no parent directory", path.display()))?;
+    let document = handoff::build_handoff(&picked.session, source, target, options, now);
+    handoff::write_handoff(dir, name, &document)
 }
 
 fn newest_session_id(source: &dyn HarnessAdapter, all_dirs: bool) -> Result<String> {
