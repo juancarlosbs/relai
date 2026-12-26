@@ -230,18 +230,25 @@ pub fn run() -> Result<()> {
             else {
                 return Ok(());
             };
-            // Resolved before writing, so a bad directory leaves no orphan handoff.
+            // Resolved and validated before writing, so a bad directory or missing
+            // launcher leaves no orphan handoff.
             let cwd = launcher::resolve_session_cwd(
                 picked.session.summary.cwd.as_deref(),
                 no_cd,
                 &current_dir()?,
             )?;
+            let _ = launcher::launch_command_from_env(picked.target, "", launch.launcher)?;
             let path = write_handoff_for(
                 &picked,
                 &handoff_options(max_chars, no_redact),
                 summarize,
                 None,
             )?;
+            let path = if path.is_absolute() {
+                path
+            } else {
+                current_dir()?.join(path)
+            };
             start(picked.target, path, cwd, &launch, &mut out)
         }
         Command::Open {
@@ -440,7 +447,7 @@ fn start(
     eprintln!(
         "relai: launching {} in {}",
         target.display_name(),
-        plan.cwd.display()
+        launcher::sanitize_terminal(&plan.cwd.display().to_string())
     );
     plan.exec()
 }
@@ -579,17 +586,28 @@ fn choose_session_id(
 
 fn clean(older_than_days: u64, dry_run: bool, out: &mut impl Write) -> Result<()> {
     let dir = paths::handoffs_dir()?;
-    let entries = match fs::read_dir(&dir) {
-        Ok(entries) => entries,
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             eprintln!("no handoffs directory at {}", dir.display());
             return Ok(());
         }
         Err(err) => {
             return Err(err)
-                .with_context(|| format!("failed to read handoffs directory {}", dir.display()));
+                .with_context(|| format!("failed to stat handoffs directory {}", dir.display()));
         }
     };
+    if meta.file_type().is_symlink() {
+        bail!("handoffs directory {} must not be a symlink", dir.display());
+    }
+    if !meta.is_dir() {
+        bail!(
+            "handoffs path {} exists and is not a directory",
+            dir.display()
+        );
+    }
+    let entries = fs::read_dir(&dir)
+        .with_context(|| format!("failed to read handoffs directory {}", dir.display()))?;
     let age = Duration::from_secs(older_than_days.saturating_mul(SECONDS_PER_DAY));
     let cutoff = SystemTime::now()
         .checked_sub(age)
