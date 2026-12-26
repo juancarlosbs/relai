@@ -380,3 +380,26 @@ fn clean_without_state_dir_is_a_no_op() {
     assert_ok(&out);
     assert!(stderr(&out).contains("no handoffs"), "{}", stderr(&out));
 }
+
+#[cfg(unix)]
+#[test]
+fn clean_rejects_symlinked_handoffs_dir() {
+    use std::os::unix::fs::symlink;
+
+    let env = Env::new();
+    let target = env.path("victim");
+    fs::create_dir_all(&target).expect("victim dir");
+    let victim_file = target.join("old.md");
+    fs::write(&victim_file, "keep").expect("write");
+    set_age(&victim_file, 40 * 86_400);
+
+    let handoffs = env.handoffs();
+    fs::create_dir_all(handoffs.parent().expect("parent")).expect("parent");
+    symlink(&target, &handoffs).expect("symlink");
+
+    assert_fails_with(&env.run(&["clean"]), "symlink");
+    assert!(
+        victim_file.exists(),
+        "symlink target file must not be deleted"
+    );
+}
