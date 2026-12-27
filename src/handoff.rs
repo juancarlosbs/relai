@@ -103,8 +103,12 @@ pub fn build_handoff(
 /// in half (a PEM block split from its END marker would no longer match).
 fn redact_session(session: &ExtractedSession) -> ExtractedSession {
     let redact = |text: &str| redact_secrets(text).into_owned();
+    let title_from_first_prompt = session
+        .turns
+        .iter()
+        .find(|t| t.role == Role::User)
+        .is_some_and(|t| one_line_title(&t.text) == session.summary.title);
     let mut session = session.clone();
-    session.summary.title = redact(&session.summary.title);
     session.summary.git_branch = session.summary.git_branch.as_deref().map(redact);
     for turn in &mut session.turns {
         turn.text = redact(&turn.text);
@@ -113,6 +117,16 @@ fn redact_session(session: &ExtractedSession) -> ExtractedSession {
             action.summary = action.summary.as_deref().map(redact);
         }
     }
+    session.summary.title = if title_from_first_prompt {
+        session
+            .turns
+            .iter()
+            .find(|t| t.role == Role::User)
+            .map(|t| one_line_title(&t.text))
+            .unwrap_or_else(|| redact(&session.summary.title))
+    } else {
+        redact(&session.summary.title)
+    };
     session
 }
 
@@ -1377,6 +1391,22 @@ mod tests {
         assert!(
             out.contains("> - ok\n> ## Injected\n>\n> body"),
             "bare CR escaped blockquote:\n{out}"
+        );
+    }
+
+    #[test]
+    fn first_prompt_derived_title_redacts_token_before_truncation() {
+        let prompt = "Test tokens sk-ant-api03-DummyToken0123456789abcdef and ghp_DummyToken0123456789abcdefghijklmnop";
+        let mut s = session(vec![turn(Role::User, prompt, vec![])], vec![]);
+        s.summary.title = one_line_title(prompt);
+        let doc = render_handoff(&s, "claude", "agy", None, &options(40_000), at(11, 0, 0));
+        assert!(
+            !doc.contains("ghp_"),
+            "truncated token leaked in title:\n{doc}"
+        );
+        assert!(
+            doc.contains("- **Title:** Test tokens [REDACTED] and [REDACTED]\n"),
+            "{doc}"
         );
     }
 }

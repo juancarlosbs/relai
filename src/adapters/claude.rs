@@ -193,9 +193,22 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 
     fn build_summarize_command(&self, prompt: &str) -> Vec<String> {
-        [NAME, "-p", "--model", "haiku", prompt]
-            .map(str::to_string)
-            .to_vec()
+        [
+            NAME,
+            "-p",
+            "--model",
+            "haiku",
+            "--no-session-persistence",
+            "--tools",
+            "",
+            "--setting-sources",
+            "user",
+            "--strict-mcp-config",
+            "--",
+            prompt,
+        ]
+        .map(str::to_string)
+        .to_vec()
     }
 }
 
@@ -835,7 +848,20 @@ mod tests {
         );
         assert_eq!(
             adapter.build_summarize_command("Summarize"),
-            vec!["claude", "-p", "--model", "haiku", "Summarize"]
+            vec![
+                "claude",
+                "-p",
+                "--model",
+                "haiku",
+                "--no-session-persistence",
+                "--tools",
+                "",
+                "--setting-sources",
+                "user",
+                "--strict-mcp-config",
+                "--",
+                "Summarize",
+            ]
         );
     }
 
